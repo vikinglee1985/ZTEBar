@@ -11,6 +11,12 @@ private final class SettingsUIState: ObservableObject {
     @Published var loginStatusIsError: Bool = false
     @Published var isVerifyingPassword: Bool = false
     @Published var savedAccounts: [String] = []
+    @Published var mihomoSecretInput: String = ""
+    @Published var mihomoPortInput: String = "9090"
+    @Published var mihomoStatusMessage: String?
+    @Published var mihomoStatusIsError: Bool = false
+    @Published var isVerifyingMihomo: Bool = false
+    @Published var savedMihomoAccounts: [String] = []
     @Published var launchAtLoginToggle: Bool = false
     @Published var launchAtLoginError: String?
 }
@@ -41,9 +47,11 @@ public struct SettingsView: View {
                 .tabItem { Label("接口诊断", systemImage: "stethoscope") }
         }
         .padding(16)
-        .frame(width: 540, height: 430)
+        .frame(width: 560, height: 470)
         .onAppear {
             uiState.savedAccounts = monitor.keychain.allSavedAccounts()
+            uiState.savedMihomoAccounts = monitor.keychain.allSavedMihomoAccounts()
+            uiState.mihomoPortInput = String(settings.mihomoPort)
             uiState.launchAtLoginToggle = settings.launchAtLoginEnabled
             if uiState.selectedTargetDeviceID.isEmpty, let first = monitor.activeDevice {
                 uiState.selectedTargetDeviceID = first.id
@@ -69,6 +77,26 @@ public struct SettingsView: View {
                 Text("开启自动隐藏后，断开随身 Wi-Fi 时顶部图标会消失；如需打开设置，重新在「应用程序」或 Spotlight 启动 ZTEBar 即可。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section("代理控制（Mihomo）") {
+                Toggle("启用代理控制（Mihomo）", isOn: $settings.enableProxyControl)
+                Text("开启后将自动探测已连设备网关的 Mihomo REST API，提供代理开关、规则/全局/直连切换、节点测速与订阅更新；关闭则完全隐藏代理模块并不做端口探测。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if settings.enableProxyControl {
+                    Picker("菜单栏代理指示", selection: Binding(
+                        get: { settings.menuBarProxyIndicatorStyle },
+                        set: { settings.menuBarProxyIndicatorStyle = $0 }
+                    )) {
+                        ForEach(MenuBarProxyIndicatorStyle.allCases) { style in
+                            Text(style.title).tag(style)
+                        }
+                    }
+
+                    Toggle("切换模式或节点时自动清理旧长连接", isOn: $settings.autoCloseConnectionsOnSwitch)
+                }
             }
 
             Section("系统集成") {
@@ -149,6 +177,69 @@ public struct SettingsView: View {
                 }
             }
 
+            if settings.enableProxyControl {
+                Section("Mihomo API 设置（默认端口 9090，无密钥可留空）") {
+                    HStack {
+                        TextField("API 端口（默认 9090）", text: $uiState.mihomoPortInput)
+                            .monospacedDigit()
+                        Button("应用端口") {
+                            if let parsed = Int(uiState.mihomoPortInput.trimmingCharacters(in: .whitespacesAndNewlines)),
+                               (1...65535).contains(parsed) {
+                                settings.mihomoPort = parsed
+                                uiState.mihomoStatusIsError = false
+                                uiState.mihomoStatusMessage = "端口已更新为 \(parsed)"
+                                Task { await monitor.refreshActiveMihomo() }
+                            } else {
+                                uiState.mihomoStatusIsError = true
+                                uiState.mihomoStatusMessage = "请输入 1-65535 的有效端口号"
+                            }
+                        }
+                    }
+
+                    if !monitor.devices.isEmpty {
+                        SecureField("可选：输入当前设备的 Mihomo Secret（无密钥留空即可）", text: $uiState.mihomoSecretInput)
+                        HStack {
+                            Button(uiState.isVerifyingMihomo ? "测试中…" : "测试连接并保存密钥") {
+                                verifyAndSaveMihomoSecret()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(uiState.isVerifyingMihomo)
+
+                            if let msg = uiState.mihomoStatusMessage {
+                                Text(msg)
+                                    .font(.caption)
+                                    .foregroundStyle(uiState.mihomoStatusIsError ? .red : .green)
+                                    .lineLimit(2)
+                            }
+                        }
+                    }
+
+                    if !uiState.savedMihomoAccounts.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("钥匙串中已保存的 Mihomo Secret")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            ForEach(uiState.savedMihomoAccounts, id: \.self) { account in
+                                HStack {
+                                    Label(account, systemImage: "lock.shield")
+                                        .font(.system(size: 12))
+                                    Spacer()
+                                    Button("删除") {
+                                        Task {
+                                            await monitor.deleteMihomoSecret(for: account)
+                                            uiState.savedMihomoAccounts = monitor.keychain.allSavedMihomoAccounts()
+                                        }
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(.red)
+                                }
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+                }
+            }
+
             Section("自定义探测网关 IP（默认自动扫描 Wi-Fi 与 USB 活跃网卡）") {
                 HStack {
                     TextField("例如 192.168.0.1 或 192.168.8.1", text: $uiState.manualHostInput)
@@ -206,6 +297,32 @@ public struct SettingsView: View {
             case .unauthenticated:
                 uiState.loginStatusIsError = true
                 uiState.loginStatusMessage = "无法连接到设备后台"
+            }
+        }
+    }
+
+    private func verifyAndSaveMihomoSecret() {
+        guard let target = monitor.devices.first(where: { $0.id == uiState.selectedTargetDeviceID }) ?? monitor.activeDevice else {
+            return
+        }
+        if let parsed = Int(uiState.mihomoPortInput.trimmingCharacters(in: .whitespacesAndNewlines)),
+           (1...65535).contains(parsed) {
+            settings.mihomoPort = parsed
+        }
+        uiState.isVerifyingMihomo = true
+        uiState.mihomoStatusMessage = nil
+
+        Task {
+            let err = await monitor.saveAndVerifyMihomoSecret(uiState.mihomoSecretInput, for: target.id, host: target.host)
+            uiState.isVerifyingMihomo = false
+            uiState.savedMihomoAccounts = monitor.keychain.allSavedMihomoAccounts()
+            if let err {
+                uiState.mihomoStatusIsError = true
+                uiState.mihomoStatusMessage = err
+            } else {
+                uiState.mihomoSecretInput = ""
+                uiState.mihomoStatusIsError = false
+                uiState.mihomoStatusMessage = "Mihomo 连接验证成功！"
             }
         }
     }

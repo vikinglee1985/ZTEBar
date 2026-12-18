@@ -288,6 +288,140 @@ public enum StationsAvailability: Sendable, Equatable {
     case available(totalCount: Int, clients: [StationClient])
 }
 
+public struct SIMSlotOption: Identifiable, Sendable, Equatable {
+    public let id: String        // ZTE sim_slot value: "0", "1", "2", "11", "12"
+    public let title: String     // e.g. "内置电信", "内置联通", "卡槽 SIM1"
+    public let shortTitle: String // e.g. "电信", "联通", "SIM1"
+    public let isPhysical: Bool
+
+    public init(id: String, title: String, shortTitle: String, isPhysical: Bool) {
+        self.id = id
+        self.title = title
+        self.shortTitle = shortTitle
+        self.isPhysical = isPhysical
+    }
+}
+
+public struct SIMSwitchInfo: Sendable, Equatable {
+    public let currentSlot: String
+    public let options: [SIMSlotOption]
+    public let smartSwitchEnabled: Bool?
+
+    public init(currentSlot: String, options: [SIMSlotOption], smartSwitchEnabled: Bool?) {
+        self.currentSlot = currentSlot
+        self.options = options
+        self.smartSwitchEnabled = smartSwitchEnabled
+    }
+
+    public var builtInOptions: [SIMSlotOption] {
+        options.filter { !$0.isPhysical }
+    }
+
+    public var physicalOptions: [SIMSlotOption] {
+        options.filter(\.isPhysical)
+    }
+
+    public var currentOption: SIMSlotOption? {
+        options.first(where: { $0.id == currentSlot })
+    }
+
+    public var isCurrentPhysical: Bool {
+        currentOption?.isPhysical ?? (currentSlot == "11" || currentSlot == "12")
+    }
+
+    public static func shortCarrierLabel(_ carrier: String) -> String {
+        let trimmed = carrier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains("电信") { return "电信" }
+        if trimmed.contains("移动") { return "移动" }
+        if trimmed.contains("联通") { return "联通" }
+        if trimmed.contains("广电") { return "广电" }
+        return trimmed
+    }
+
+    /// Builds supported SIM options dynamically from ZTE capability flags (F50 Pro 4-SIM vs U30 Air 2-SIM).
+    public static func build(
+        dualSimSupport: String?,
+        simSlot: String?,
+        smartSwitch: String?,
+        supportPSim: String?,
+        supportESimCM: String?,
+        supportESimCT: String?,
+        supportESimCU: String?,
+        deviceKind: DeviceKind = .genericZTE,
+        currentCarrier: String? = nil,
+        rememberedCarriers: [String: String] = [:]
+    ) -> SIMSwitchInfo? {
+        var options: [SIMSlotOption] = []
+
+        // Order matches F50 Pro WebUI (tmpl/adm/sim_switch.html): CT(1), CM(0), CU(2), SIM1(11), SIM2(12)
+        if supportESimCT == "1" {
+            options.append(SIMSlotOption(id: "1", title: "内置中国电信", shortTitle: "中国电信", isPhysical: false))
+        }
+        if supportESimCM == "1" {
+            options.append(SIMSlotOption(id: "0", title: "内置中国移动", shortTitle: "中国移动", isPhysical: false))
+        }
+        if supportESimCU == "1" {
+            options.append(SIMSlotOption(id: "2", title: "内置中国联通", shortTitle: "中国联通", isPhysical: false))
+        }
+        if supportPSim == "1" {
+            options.append(SIMSlotOption(id: "11", title: "卡槽 SIM1", shortTitle: "SIM1", isPhysical: true))
+            options.append(SIMSlotOption(id: "12", title: "卡槽 SIM2", shortTitle: "SIM2", isPhysical: true))
+        }
+
+        // Fallback for U30 Air (built-in dual-SIM: slot "0" = 中国电信, slot "1" = 中国移动)
+        if options.isEmpty && (dualSimSupport == "1" || deviceKind == .u30Air) {
+            if deviceKind == .u30Air {
+                options = [
+                    SIMSlotOption(id: "0", title: "内置中国电信", shortTitle: "中国电信", isPhysical: false),
+                    SIMSlotOption(id: "1", title: "内置中国移动", shortTitle: "中国移动", isPhysical: false)
+                ]
+            } else {
+                options = [
+                    SIMSlotOption(id: "0", title: "内置 SIM1", shortTitle: "内置 SIM1", isPhysical: false),
+                    SIMSlotOption(id: "1", title: "内置 SIM2", shortTitle: "内置 SIM2", isPhysical: false)
+                ]
+            }
+        }
+
+        guard !options.isEmpty else { return nil }
+        let current = (simSlot?.isEmpty == false ? simSlot! : options[0].id)
+
+        let normalizedLiveCarrier: String? = {
+            guard let raw = currentCarrier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty, raw != "未知运营商" else { return nil }
+            return raw
+        }()
+
+        // Enrich options with live active carrier or previously remembered per-slot carrier
+        for idx in options.indices {
+            let opt = options[idx]
+            let detectedCarrier: String? = (opt.id == current ? normalizedLiveCarrier : nil) ?? rememberedCarriers[opt.id]
+            guard let carrier = detectedCarrier, !carrier.isEmpty else { continue }
+
+            if opt.isPhysical {
+                let slotLabel = opt.id == "11" ? "SIM1" : (opt.id == "12" ? "SIM2" : opt.shortTitle)
+                let shortCarrier = shortCarrierLabel(carrier)
+                options[idx] = SIMSlotOption(
+                    id: opt.id,
+                    title: "卡槽 \(slotLabel) · \(carrier)",
+                    shortTitle: "\(slotLabel) · \(shortCarrier)",
+                    isPhysical: true
+                )
+            } else if opt.shortTitle != carrier {
+                options[idx] = SIMSlotOption(
+                    id: opt.id,
+                    title: "内置\(carrier)",
+                    shortTitle: carrier,
+                    isPhysical: false
+                )
+            }
+        }
+
+        let smart: Bool? = smartSwitch.map { $0 == "1" }
+        return SIMSwitchInfo(currentSlot: current, options: options, smartSwitchEnabled: smart)
+    }
+}
+
 public struct ZTEDeviceSnapshot: Identifiable, Sendable, Equatable {
     /// Stable device key used for multi-device selection and Keychain credential storage.
     public let id: String
@@ -300,6 +434,7 @@ public struct ZTEDeviceSnapshot: Identifiable, Sendable, Equatable {
     public let ssid: String?
     public let carrier: String
     public let simSlot: String?
+    public let simSwitch: SIMSwitchInfo?
     public let isRoaming: Bool
     public let isInternetConnected: Bool
     public let pppStatus: String
@@ -314,8 +449,13 @@ public struct ZTEDeviceSnapshot: Identifiable, Sendable, Equatable {
     public let rawDiagnosticJSON: String
 
     public var displayTitle: String {
-        if !modelName.isEmpty { return modelName }
-        return kind.rawValue
+        switch kind {
+        case .u30Air: return "U30 Air"
+        case .f50Pro: return "F50 Pro"
+        case .f50: return "F50"
+        case .genericZTE:
+            return !modelName.isEmpty ? modelName : kind.rawValue
+        }
     }
 
     public var adminURL: URL? {

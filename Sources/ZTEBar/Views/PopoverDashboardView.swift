@@ -1,8 +1,19 @@
 import AppKit
 import SwiftUI
 
+private enum PopoverTab: String, CaseIterable {
+    case device = "设备状态"
+    case proxy = "代理控制"
+}
+
 @MainActor
 private final class PopoverUIState: ObservableObject {
+    @Published var selectedTab: PopoverTab = .device
+    @Published var isTogglingQuickProxy = false
+    @Published var switchingSIMSlotID: String?
+    @Published var isUpdatingSmartSwitch = false
+    @Published var simSwitchMessage: String?
+    @Published var simSwitchIsError = false
     @Published var stationsExpanded = false
     @Published var smsExpanded = true
     @Published var showAllSMS = false
@@ -43,18 +54,38 @@ public struct PopoverDashboardView: View {
                     deviceSwitcherBar
                     Divider()
                 }
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(spacing: 10) {
-                        headerOverviewCard(device)
-                        batteryAndTempCard(device)
-                        trafficCard(device)
-                        rfSignalCard(device)
-                        stationsCard(device)
-                        smsCard(device)
-                    }
-                    .padding(12)
+                if shouldShowProxyTab {
+                    popoverTabBar
+                    Divider()
                 }
-                .frame(maxHeight: 580)
+                if shouldShowProxyTab && uiState.selectedTab == .proxy {
+                    ProxyControlView(
+                        monitor: monitor,
+                        settings: settings,
+                        onOpenSettings: onOpenSettings
+                    )
+                    .padding(10)
+                    .frame(height: 540, alignment: .top)
+                } else {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(spacing: 10) {
+                            headerOverviewCard(device)
+                            if settings.enableProxyControl {
+                                compactProxyQuickBar
+                            }
+                            if let simSwitch = device.simSwitch {
+                                simSwitchCard(device, simSwitch: simSwitch)
+                            }
+                            batteryAndTempCard(device)
+                            trafficCard(device)
+                            rfSignalCard(device)
+                            stationsCard(device)
+                            smsCard(device)
+                        }
+                        .padding(12)
+                    }
+                    .frame(height: 540)
+                }
             } else {
                 offlineView
             }
@@ -62,7 +93,7 @@ public struct PopoverDashboardView: View {
             Divider()
             footerBar
         }
-        .frame(width: 368)
+        .frame(width: 384)
     }
 
     // MARK: - Multi-Device Switcher
@@ -92,6 +123,312 @@ public struct PopoverDashboardView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+    }
+
+    // MARK: - Dual Tab Switcher & Compact Proxy Bar
+
+    private var shouldShowProxyTab: Bool {
+        guard settings.enableProxyControl else { return false }
+        switch monitor.activeMihomo {
+        case .available, .unauthorized:
+            return true
+        case .disabled, .unavailable:
+            return false
+        }
+    }
+
+    private var popoverTabBar: some View {
+        HStack(spacing: 6) {
+            ForEach(PopoverTab.allCases, id: \.self) { tab in
+                let isSelected = uiState.selectedTab == tab
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        uiState.selectedTab = tab
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: tab == .device ? "wifi.router" : "globe.asia.australia.fill")
+                            .font(.system(size: 11))
+                        Text(tab.rawValue)
+                            .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                        if tab == .proxy, let snap = monitor.activeMihomoSnapshot {
+                            Circle()
+                                .fill(snap.mode.isProxyEnabled ? Color.green : Color.orange)
+                                .frame(width: 6, height: 6)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(isSelected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.04))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(isSelected ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 0.8)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+    }
+
+    @ViewBuilder
+    private var compactProxyQuickBar: some View {
+        switch monitor.activeMihomo {
+        case .available(let snap):
+            DashboardCard {
+                HStack(spacing: 8) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            uiState.selectedTab = .proxy
+                        }
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: snap.mode.isProxyEnabled ? "globe.asia.australia.fill" : "arrow.right.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(snap.mode.isProxyEnabled ? Color.accentColor : Color.orange)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                HStack(spacing: 5) {
+                                    Text("Mihomo")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    statusPill(
+                                        text: snap.mode.title,
+                                        color: snap.mode == .direct ? .orange : (snap.mode == .global ? .purple : .green)
+                                    )
+                                }
+                                Text(snap.primaryExitDisplayName)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            Spacer(minLength: 4)
+                            Text("切换 ›")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Toggle("", isOn: Binding(
+                        get: { snap.mode.isProxyEnabled },
+                        set: { enabled in
+                            uiState.isTogglingQuickProxy = true
+                            Task {
+                                _ = await monitor.setProxyEnabled(enabled)
+                                uiState.isTogglingQuickProxy = false
+                            }
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .labelsHidden()
+                    .disabled(uiState.isTogglingQuickProxy)
+                }
+            }
+        case .unauthorized:
+            DashboardCard {
+                HStack(spacing: 8) {
+                    Image(systemName: "key.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.orange)
+                    Text("Mihomo 需要配置 API Secret")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("去配置", action: onOpenSettings)
+                        .font(.system(size: 11))
+                        .buttonStyle(.link)
+                }
+            }
+        case .disabled, .unavailable:
+            EmptyView()
+        }
+    }
+
+    // MARK: - 1.5 SIM / Network Switch Card
+
+    private func simSwitchCard(_ device: ZTEDeviceSnapshot, simSwitch: SIMSwitchInfo) -> some View {
+        let builtIn = simSwitch.builtInOptions
+        let physical = simSwitch.physicalOptions
+        let hasBothTypes = !builtIn.isEmpty && !physical.isEmpty
+        let isLoggedIn = device.authState == .authenticated
+
+        return DashboardCard {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Label("网络 / SIM 切换", systemImage: "simcard.2.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+
+                    if let current = simSwitch.currentOption {
+                        statusPill(
+                            text: current.title,
+                            color: current.isPhysical ? .blue : .teal
+                        )
+                    }
+
+                    Spacer()
+
+                    if !isLoggedIn {
+                        Button("登录以切换", action: onOpenSettings)
+                            .font(.system(size: 10))
+                            .buttonStyle(.link)
+                    } else if !simSwitch.isCurrentPhysical, let smartOn = simSwitch.smartSwitchEnabled {
+                        Toggle("智能切卡", isOn: Binding(
+                            get: { smartOn },
+                            set: { newValue in
+                                toggleSmartSIMSwitch(newValue, on: device)
+                            }
+                        ))
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .disabled(uiState.isUpdatingSmartSwitch || uiState.switchingSIMSlotID != nil)
+                    }
+                }
+
+                if hasBothTypes {
+                    // F50 Pro: Built-in eSIM networks + 2 physical SIM slots
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text("内置网络")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 46, alignment: .leading)
+                            HStack(spacing: 5) {
+                                ForEach(builtIn) { option in
+                                    simSlotButton(option: option, isCurrent: simSwitch.currentSlot == option.id, device: device)
+                                }
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            Text("实体卡槽")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 46, alignment: .leading)
+                            HStack(spacing: 5) {
+                                ForEach(physical) { option in
+                                    simSlotButton(option: option, isCurrent: simSwitch.currentSlot == option.id, device: device)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // U30 Air (built-in dual SIM) or physical-only layout
+                    HStack(spacing: 6) {
+                        ForEach(simSwitch.options) { option in
+                            simSlotButton(option: option, isCurrent: simSwitch.currentSlot == option.id, device: device)
+                        }
+                    }
+                }
+
+                if let msg = uiState.simSwitchMessage {
+                    HStack(spacing: 5) {
+                        Image(systemName: uiState.simSwitchIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .font(.system(size: 10))
+                        Text(msg)
+                            .font(.system(size: 10, weight: .medium))
+                            .lineLimit(2)
+                        Spacer()
+                    }
+                    .foregroundStyle(uiState.simSwitchIsError ? .red : .green)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background((uiState.simSwitchIsError ? Color.red : Color.green).opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+            }
+        }
+    }
+
+    private func simSlotButton(option: SIMSlotOption, isCurrent: Bool, device: ZTEDeviceSnapshot) -> some View {
+        let isSwitching = uiState.switchingSIMSlotID == option.id
+        let isLoggedIn = device.authState == .authenticated
+        let tint: Color = option.isPhysical ? .blue : .teal
+
+        return Button {
+            guard !isCurrent else { return }
+            if !isLoggedIn {
+                showSIMSwitchFeedback("请先在设置中配置设备后台密码后再切换", isError: true)
+                return
+            }
+            performSIMSwitch(to: option, on: device)
+        } label: {
+            HStack(spacing: 4) {
+                if isSwitching {
+                    ProgressView().controlSize(.mini)
+                        .frame(width: 11, height: 11)
+                } else {
+                    Image(systemName: option.isPhysical ? "simcard.fill" : "antenna.radiowaves.left.and.right")
+                        .font(.system(size: 9.5))
+                }
+                Text(option.shortTitle)
+                    .font(.system(size: 11, weight: isCurrent ? .semibold : .regular))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5)
+            .padding(.horizontal, 6)
+            .background(isCurrent ? tint.opacity(0.18) : Color.primary.opacity(0.04))
+            .foregroundStyle(isCurrent ? tint : Color.primary)
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(isCurrent ? tint.opacity(0.45) : Color.primary.opacity(0.06), lineWidth: 0.8)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(uiState.switchingSIMSlotID != nil)
+    }
+
+    private func performSIMSwitch(to option: SIMSlotOption, on device: ZTEDeviceSnapshot) {
+        uiState.switchingSIMSlotID = option.id
+        uiState.simSwitchMessage = nil
+        Task {
+            let err = await monitor.switchSIMSlot(option.id, on: device)
+            uiState.switchingSIMSlotID = nil
+            if let err {
+                showSIMSwitchFeedback(err, isError: true)
+            } else {
+                showSIMSwitchFeedback("已切换至 \(option.title)，正在重新搜网…", isError: false)
+            }
+        }
+    }
+
+    private func toggleSmartSIMSwitch(_ enabled: Bool, on device: ZTEDeviceSnapshot) {
+        uiState.isUpdatingSmartSwitch = true
+        Task {
+            let err = await monitor.setDualSIMSmartSwitch(enabled, on: device)
+            uiState.isUpdatingSmartSwitch = false
+            if let err {
+                showSIMSwitchFeedback(err, isError: true)
+            } else {
+                showSIMSwitchFeedback(enabled ? "已开启智能切卡" : "已关闭智能切卡", isError: false)
+            }
+        }
+    }
+
+    private func showSIMSwitchFeedback(_ msg: String, isError: Bool) {
+        withAnimation(.easeInOut(duration: 0.15)) {
+            uiState.simSwitchMessage = msg
+            uiState.simSwitchIsError = isError
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+            withAnimation(.easeInOut(duration: 0.15)) {
+                if uiState.simSwitchMessage == msg {
+                    uiState.simSwitchMessage = nil
+                }
+            }
+        }
     }
 
     // MARK: - 1. Overview Card

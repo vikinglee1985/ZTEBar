@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 public final class DeviceMonitor: ObservableObject {
     @Published public private(set) var devices: [ZTEDeviceSnapshot] = []
+    @Published public private(set) var mihomoByDeviceID: [String: MihomoAvailability] = [:]
     @Published public private(set) var lastKnownSnapshot: ZTEDeviceSnapshot?
     @Published public private(set) var isScanning: Bool = false
     @Published public private(set) var lastScanError: String?
@@ -22,6 +23,7 @@ public final class DeviceMonitor: ObservableObject {
 
     public let settings: AppSettings
     public let apiClient: ZTEAPIClient
+    public let mihomoClient: MihomoAPIClient
     public let keychain: KeychainStore
 
     private let discovery = NetworkDiscovery()
@@ -32,10 +34,12 @@ public final class DeviceMonitor: ObservableObject {
     public init(
         settings: AppSettings,
         apiClient: ZTEAPIClient = ZTEAPIClient(),
+        mihomoClient: MihomoAPIClient = MihomoAPIClient(),
         keychain: KeychainStore = .shared
     ) {
         self.settings = settings
         self.apiClient = apiClient
+        self.mihomoClient = mihomoClient
         self.keychain = keychain
         observeSettings()
     }
@@ -47,11 +51,21 @@ public final class DeviceMonitor: ObservableObject {
         return devices.first
     }
 
+    public var activeMihomo: MihomoAvailability {
+        guard settings.enableProxyControl else { return .disabled }
+        guard let device = activeDevice else { return .unavailable }
+        return mihomoByDeviceID[device.id] ?? .unavailable
+    }
+
+    public var activeMihomoSnapshot: MihomoSnapshot? {
+        activeMihomo.snapshot
+    }
+
     public var isConnected: Bool {
         !devices.isEmpty
     }
 
-    /// Controls `MenuBarExtra(isInserted:)` when the user enables auto-hide while offline.
+    /// Controls menu bar visibility when the user enables auto-hide while offline.
     public var shouldShowMenuBarExtra: Bool {
         if !settings.autoHideWhenOffline {
             return true
@@ -96,14 +110,21 @@ public final class DeviceMonitor: ObservableObject {
         let gateways = discovery.discoverCandidateGateways(customHosts: settings.customGateways)
         let keychainRef = self.keychain
         let clientRef = self.apiClient
+        let rememberedCarrierSnapshot = settings.allRememberedSlotCarriers()
 
         var found: [ZTEDeviceSnapshot] = []
         await withTaskGroup(of: ZTEDeviceSnapshot?.self) { group in
             for gw in gateways {
                 group.addTask {
-                    await clientRef.probeAndFetch(gateway: gw) { deviceID, host in
-                        keychainRef.password(for: deviceID) ?? keychainRef.password(for: host)
-                    }
+                    await clientRef.probeAndFetch(
+                        gateway: gw,
+                        rememberedCarriersLookup: { deviceID in
+                            rememberedCarrierSnapshot[deviceID] ?? [:]
+                        },
+                        passwordLookup: { deviceID, host in
+                            keychainRef.password(for: deviceID) ?? keychainRef.password(for: host)
+                        }
+                    )
                 }
             }
             for await maybeSnapshot in group {
@@ -131,14 +152,50 @@ public final class DeviceMonitor: ObservableObject {
             return lhs.displayTitle < rhs.displayTitle
         }
 
+        // Persist detected carrier per (deviceID, simSlot) so physical SIM1/SIM2 show carrier names even when inactive
+        for snap in sorted {
+            if let slot = snap.simSlot, !slot.isEmpty, snap.carrier != "未知运营商" {
+                settings.rememberCarrier(snap.carrier, forDevice: snap.id, slotID: slot)
+            }
+        }
+
         devices = sorted
         lastUpdatedAt = Date()
+
+        // Fetch Mihomo status for all discovered ZTE devices when proxy control is enabled
+        if settings.enableProxyControl && !sorted.isEmpty {
+            let port = settings.mihomoPort
+            let mihomoRef = self.mihomoClient
+            var mihomoResults: [String: MihomoAvailability] = [:]
+            await withTaskGroup(of: (String, MihomoAvailability).self) { group in
+                for dev in sorted {
+                    let secret = keychainRef.mihomoSecret(for: dev.id) ?? keychainRef.mihomoSecret(for: dev.host)
+                    group.addTask {
+                        let state = await mihomoRef.fetchSnapshot(host: dev.host, port: port, secret: secret)
+                        return (dev.id, state)
+                    }
+                }
+                for await (devID, state) in group {
+                    mihomoResults[devID] = state
+                }
+            }
+            mihomoByDeviceID = mihomoResults
+        } else {
+            if !mihomoByDeviceID.isEmpty {
+                mihomoByDeviceID = [:]
+            }
+        }
 
         if let current = activeDevice {
             lastKnownSnapshot = current
             lastScanError = nil
             if settings.selectedDeviceID != current.id {
                 settings.selectedDeviceID = current.id
+            }
+            if let snap = mihomoByDeviceID[current.id]?.snapshot, snap.mode != .direct {
+                if settings.lastActiveProxyMode != snap.mode {
+                    settings.lastActiveProxyMode = snap.mode
+                }
             }
             for snap in sorted {
                 NotificationManager.shared.evaluate(snapshot: snap, settings: settings)
@@ -149,6 +206,23 @@ public final class DeviceMonitor: ObservableObject {
 
         reschedulePolling()
     }
+
+    public func refreshActiveMihomo() async {
+        guard settings.enableProxyControl, let dev = activeDevice else {
+            if !settings.enableProxyControl {
+                mihomoByDeviceID = [:]
+            }
+            return
+        }
+        let secret = keychain.mihomoSecret(for: dev.id) ?? keychain.mihomoSecret(for: dev.host)
+        let state = await mihomoClient.fetchSnapshot(host: dev.host, port: settings.mihomoPort, secret: secret)
+        mihomoByDeviceID[dev.id] = state
+        if let snap = state.snapshot, snap.mode != .direct {
+            settings.lastActiveProxyMode = snap.mode
+        }
+    }
+
+    // MARK: - Router Keychain Actions
 
     public func saveAndVerifyPassword(_ password: String, for deviceID: String, host: String) async -> AuthState {
         await apiClient.clearLoginFailure(for: deviceID, host: host)
@@ -167,6 +241,170 @@ public final class DeviceMonitor: ObservableObject {
             await apiClient.resetSession(for: host)
         }
         await refreshNow()
+    }
+
+    // MARK: - Mihomo Actions
+
+    public func setProxyEnabled(_ enabled: Bool) async -> String? {
+        let targetMode: MihomoMode = enabled ? settings.lastActiveProxyMode : .direct
+        return await setProxyMode(targetMode)
+    }
+
+    public func setProxyMode(_ mode: MihomoMode) async -> String? {
+        guard settings.enableProxyControl, let dev = activeDevice else { return "未检测到在线设备" }
+        let secret = keychain.mihomoSecret(for: dev.id) ?? keychain.mihomoSecret(for: dev.host)
+        if mode != .direct {
+            settings.lastActiveProxyMode = mode
+        }
+        do {
+            try await mihomoClient.setMode(
+                host: dev.host,
+                port: settings.mihomoPort,
+                secret: secret,
+                mode: mode,
+                closeConnections: settings.autoCloseConnectionsOnSwitch
+            )
+            await refreshActiveMihomo()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    public func selectProxy(_ proxyName: String, inGroup groupName: String) async -> String? {
+        guard settings.enableProxyControl, let dev = activeDevice else { return "未检测到在线设备" }
+        let secret = keychain.mihomoSecret(for: dev.id) ?? keychain.mihomoSecret(for: dev.host)
+        do {
+            try await mihomoClient.selectProxy(
+                host: dev.host,
+                port: settings.mihomoPort,
+                secret: secret,
+                group: groupName,
+                proxy: proxyName,
+                closeConnections: settings.autoCloseConnectionsOnSwitch
+            )
+            await refreshActiveMihomo()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    public func testGroupDelay(groupName: String) async -> Result<[String: Int], Error> {
+        guard settings.enableProxyControl, let dev = activeDevice else {
+            return .failure(MihomoClientError.networkError("未检测到在线设备"))
+        }
+        let secret = keychain.mihomoSecret(for: dev.id) ?? keychain.mihomoSecret(for: dev.host)
+        do {
+            let delays = try await mihomoClient.testGroupDelay(
+                host: dev.host,
+                port: settings.mihomoPort,
+                secret: secret,
+                group: groupName
+            )
+            await refreshActiveMihomo()
+            return .success(delays)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    public func testSingleProxyDelay(proxyName: String) async -> Int? {
+        guard settings.enableProxyControl, let dev = activeDevice else { return nil }
+        let secret = keychain.mihomoSecret(for: dev.id) ?? keychain.mihomoSecret(for: dev.host)
+        let delay = try? await mihomoClient.testSingleProxyDelay(
+            host: dev.host,
+            port: settings.mihomoPort,
+            secret: secret,
+            proxyName: proxyName
+        )
+        await refreshActiveMihomo()
+        return delay
+    }
+
+    public func updateProvider(name: String) async -> String? {
+        guard settings.enableProxyControl, let dev = activeDevice else { return "未检测到在线设备" }
+        let secret = keychain.mihomoSecret(for: dev.id) ?? keychain.mihomoSecret(for: dev.host)
+        do {
+            try await mihomoClient.updateProvider(
+                host: dev.host,
+                port: settings.mihomoPort,
+                secret: secret,
+                providerName: name
+            )
+            await refreshActiveMihomo()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    public func closeAllProxyConnections() async -> String? {
+        guard settings.enableProxyControl, let dev = activeDevice else { return "未检测到在线设备" }
+        let secret = keychain.mihomoSecret(for: dev.id) ?? keychain.mihomoSecret(for: dev.host)
+        do {
+            try await mihomoClient.closeAllConnections(
+                host: dev.host,
+                port: settings.mihomoPort,
+                secret: secret
+            )
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    public func saveAndVerifyMihomoSecret(_ secret: String, for deviceID: String, host: String) async -> String? {
+        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let res = await mihomoClient.testConnection(host: host, port: settings.mihomoPort, secret: trimmed.isEmpty ? nil : trimmed)
+        switch res {
+        case .success:
+            if trimmed.isEmpty {
+                keychain.deleteMihomoSecret(for: deviceID)
+            } else {
+                keychain.saveMihomoSecret(trimmed, for: deviceID)
+            }
+            await refreshActiveMihomo()
+            return nil
+        case .failure(let err):
+            return err.localizedDescription
+        }
+    }
+
+    public func deleteMihomoSecret(for account: String) async {
+        keychain.deleteMihomoSecret(for: account)
+        await refreshActiveMihomo()
+    }
+
+    // MARK: - SIM / Network Switch Actions
+
+    public func switchSIMSlot(_ slot: String, on device: ZTEDeviceSnapshot) async -> String? {
+        let password = keychain.password(for: device.id) ?? keychain.password(for: device.host)
+        do {
+            try await apiClient.setSimSlot(host: device.host, slot: slot, password: password)
+            await refreshNow()
+            // Modem re-registration usually takes 2~5s after switching SIM; schedule follow-up polls.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                await self?.refreshNow()
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                await self?.refreshNow()
+            }
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    public func setDualSIMSmartSwitch(_ enabled: Bool, on device: ZTEDeviceSnapshot) async -> String? {
+        let password = keychain.password(for: device.id) ?? keychain.password(for: device.host)
+        do {
+            try await apiClient.setDualSimSmartSwitch(host: device.host, enabled: enabled, password: password)
+            await refreshNow()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
     }
 
     // MARK: - SMS Actions
@@ -214,8 +452,14 @@ public final class DeviceMonitor: ObservableObject {
         settings.objectWillChange
             .debounce(for: .milliseconds(150), scheduler: RunLoop.main)
             .sink { [weak self] _ in
-                self?.reschedulePolling()
-                self?.objectWillChange.send()
+                guard let self else { return }
+                if !self.settings.enableProxyControl && !self.mihomoByDeviceID.isEmpty {
+                    self.mihomoByDeviceID = [:]
+                } else if self.settings.enableProxyControl && self.isConnected && self.mihomoByDeviceID.isEmpty {
+                    Task { await self.refreshActiveMihomo() }
+                }
+                self.reschedulePolling()
+                self.objectWillChange.send()
             }
             .store(in: &cancellables)
     }

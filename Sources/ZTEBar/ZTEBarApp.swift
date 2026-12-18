@@ -117,7 +117,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             img?.isTemplate = true
             button.image = img
 
-            let text: String
+            var text: String
             switch settings.menuBarDisplayStyle {
             case .iconOnly:
                 text = ""
@@ -139,11 +139,33 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
                 }
             }
 
+            // Optional Mihomo proxy indicator in menu bar
+            if settings.enableProxyControl,
+               settings.menuBarDisplayStyle != .iconOnly,
+               let mihomo = monitor.activeMihomoSnapshot {
+                switch settings.menuBarProxyIndicatorStyle {
+                case .compactRegionOrMode:
+                    if let badge = mihomo.primaryMenuBarBadge {
+                        text += " \(badge)"
+                    }
+                case .nonRuleOnly:
+                    if mihomo.mode != .rule {
+                        text += " \(mihomo.mode.title)"
+                    }
+                case .hidden:
+                    break
+                }
+            }
+
             button.attributedTitle = NSAttributedString(
                 string: text,
                 attributes: [.font: font]
             )
-            button.toolTip = "\(device.displayTitle) · \(device.carrier) \(device.rf.shortNetworkBadge)"
+            if settings.enableProxyControl, let mihomo = monitor.activeMihomoSnapshot {
+                button.toolTip = "\(device.displayTitle) · \(device.carrier) \(device.rf.shortNetworkBadge) · Mihomo(\(mihomo.mode.title): \(mihomo.primaryExitDisplayName))"
+            } else {
+                button.toolTip = "\(device.displayTitle) · \(device.carrier) \(device.rf.shortNetworkBadge)"
+            }
         } else {
             let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
             let img = NSImage(

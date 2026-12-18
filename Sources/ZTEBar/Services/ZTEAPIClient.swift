@@ -57,6 +57,7 @@ public actor ZTEAPIClient {
     /// Probes a gateway and returns a full snapshot if it is a ZTE hotspot (U30 Air / F50 Pro / compatible).
     public func probeAndFetch(
         gateway: DiscoveredGateway,
+        rememberedCarriersLookup: @Sendable (_ deviceID: String) -> [String: String] = { _ in [:] },
         passwordLookup: @Sendable (_ deviceID: String, _ host: String) -> String?
     ) async -> ZTEDeviceSnapshot? {
         let host = gateway.host
@@ -66,6 +67,8 @@ public actor ZTEAPIClient {
             "model_name", "cr_version", "wa_inner_version", "hardware_version",
             "LD", "RD", "loginfo",
             "mc_modem_main_state", "ppp_status", "sim_slot", "sim_pin_status",
+            "dual_sim_support", "dual_sim_smart_switch",
+            "is_support_psim", "is_support_esim_cm", "is_support_esim_ct", "is_support_esim_cu",
             "network_type", "network_provider", "network_provider_fullname",
             "network_signalbar", "signalbar", "network_simcard_roam",
             "Z5g_rsrp", "network_lte_rsrp", "network_rscp", "lte_rssi", "network_rssi",
@@ -199,7 +202,8 @@ public actor ZTEAPIClient {
             authState: authState,
             merged: merged,
             stations: stationsResult,
-            sms: smsResult
+            sms: smsResult,
+            rememberedCarriers: rememberedCarriersLookup(deviceID)
         )
     }
 
@@ -406,6 +410,34 @@ public actor ZTEAPIClient {
         let computedUnread = decoded.filter(\.isUnread).count
         let unreadCount = devUnread ?? genericUnread ?? computedUnread
         return .available(unreadCount: max(unreadCount, computedUnread), messages: decoded)
+    }
+
+    // MARK: - SIM / Network Switch Actions
+
+    public func setSimSlot(host: String, slot: String, password: String?) async throws {
+        let response = try await postAuthenticatedCommand(
+            host: host,
+            goformId: "SET_SIM_SLOT",
+            extraItems: [("sim_slot", slot)],
+            password: password,
+            timeout: 6.0
+        )
+        guard response["result"]?.stringValue == "success" else {
+            throw ZTEClientError.networkError("切换 SIM 卡失败（\(response["result"]?.stringValue ?? "未知响应")）")
+        }
+    }
+
+    public func setDualSimSmartSwitch(host: String, enabled: Bool, password: String?) async throws {
+        let response = try await postAuthenticatedCommand(
+            host: host,
+            goformId: "SET_DUAL_SIM_SMART_SWITCH",
+            extraItems: [("dual_sim_smart_switch", enabled ? "1" : "0")],
+            password: password,
+            timeout: 5.0
+        )
+        guard response["result"]?.stringValue == "success" else {
+            throw ZTEClientError.networkError("更新智能切卡设置失败（\(response["result"]?.stringValue ?? "未知响应")）")
+        }
     }
 
     // MARK: - SMS Actions (Mark Read, Delete, Send)
@@ -642,12 +674,25 @@ public actor ZTEAPIClient {
         authState: AuthState,
         merged: [String: FlexibleJSONValue],
         stations: StationsAvailability,
-        sms: SMSAvailability
+        sms: SMSAvailability,
+        rememberedCarriers: [String: String]
     ) -> ZTEDeviceSnapshot {
         let carrier = merged["network_provider_fullname"]?.stringValue
             ?? merged["network_provider"]?.stringValue
             ?? "未知运营商"
         let simSlot = merged["sim_slot"]?.stringValue
+        let simSwitch = SIMSwitchInfo.build(
+            dualSimSupport: merged["dual_sim_support"]?.stringValue,
+            simSlot: simSlot,
+            smartSwitch: merged["dual_sim_smart_switch"]?.stringValue,
+            supportPSim: merged["is_support_psim"]?.stringValue,
+            supportESimCM: merged["is_support_esim_cm"]?.stringValue,
+            supportESimCT: merged["is_support_esim_ct"]?.stringValue,
+            supportESimCU: merged["is_support_esim_cu"]?.stringValue,
+            deviceKind: kind,
+            currentCarrier: carrier,
+            rememberedCarriers: rememberedCarriers
+        )
         let isRoaming = merged["network_simcard_roam"]?.stringValue == "1"
         let pppStatus = merged["ppp_status"]?.stringValue ?? "ppp_disconnected"
         let isInternetConnected = pppStatus.contains("connected") && !pppStatus.contains("disconnected")
@@ -781,6 +826,7 @@ public actor ZTEAPIClient {
             ssid: ssid,
             carrier: carrier,
             simSlot: simSlot,
+            simSwitch: simSwitch,
             isRoaming: isRoaming,
             isInternetConnected: isInternetConnected,
             pppStatus: pppStatus,

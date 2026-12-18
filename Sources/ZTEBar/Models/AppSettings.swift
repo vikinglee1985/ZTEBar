@@ -36,12 +36,95 @@ public final class AppSettings: ObservableObject {
     @AppStorage("customGatewaysCSV") public var customGatewaysCSV: String = "192.168.0.1"
     @AppStorage("selectedDeviceID") public var selectedDeviceID: String = ""
 
+    // MARK: - v2.0.0 Mihomo Proxy Control Settings
+    @AppStorage("enableProxyControl") public var enableProxyControl: Bool = true
+    @AppStorage("mihomoPort") public var mihomoPort: Int = 9090
+    @AppStorage("autoCloseConnectionsOnSwitch") public var autoCloseConnectionsOnSwitch: Bool = true
+    @AppStorage("menuBarProxyIndicatorStyle") public var menuBarProxyIndicatorStyleRaw: String = MenuBarProxyIndicatorStyle.compactRegionOrMode.rawValue
+    @AppStorage("lastActiveProxyMode") public var lastActiveProxyModeRaw: String = MihomoMode.rule.rawValue
+    @AppStorage("pinnedProxyGroupsJSON") public var pinnedProxyGroupsJSON: String = ""
+    @AppStorage("rememberedSlotCarriersJSON") public var rememberedSlotCarriersJSON: String = ""
+
+    public func rememberedCarriers(for deviceID: String) -> [String: String] {
+        allRememberedSlotCarriers()[deviceID] ?? [:]
+    }
+
+    public func rememberCarrier(_ carrier: String, forDevice deviceID: String, slotID: String) {
+        let trimmed = carrier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "未知运营商", !slotID.isEmpty else { return }
+        var all = allRememberedSlotCarriers()
+        var devMap = all[deviceID] ?? [:]
+        guard devMap[slotID] != trimmed else { return }
+        devMap[slotID] = trimmed
+        all[deviceID] = devMap
+        if let data = try? JSONEncoder().encode(all),
+           let str = String(data: data, encoding: .utf8) {
+            rememberedSlotCarriersJSON = str
+        }
+    }
+
+    public func allRememberedSlotCarriers() -> [String: [String: String]] {
+        guard !rememberedSlotCarriersJSON.isEmpty,
+              let data = rememberedSlotCarriersJSON.data(using: .utf8),
+              let dict = try? JSONDecoder().decode([String: [String: String]].self, from: data) else {
+            return [:]
+        }
+        return dict
+    }
+
     public var menuBarDisplayStyle: MenuBarDisplayStyle {
         get { MenuBarDisplayStyle(rawValue: menuBarDisplayStyleRaw) ?? .compactWithSpeed }
         set {
             menuBarDisplayStyleRaw = newValue.rawValue
             objectWillChange.send()
         }
+    }
+
+    public var menuBarProxyIndicatorStyle: MenuBarProxyIndicatorStyle {
+        get { MenuBarProxyIndicatorStyle(rawValue: menuBarProxyIndicatorStyleRaw) ?? .compactRegionOrMode }
+        set {
+            menuBarProxyIndicatorStyleRaw = newValue.rawValue
+            objectWillChange.send()
+        }
+    }
+
+    public var lastActiveProxyMode: MihomoMode {
+        get {
+            let parsed = MihomoMode.parse(lastActiveProxyModeRaw)
+            return parsed == .direct ? .rule : parsed
+        }
+        set {
+            guard newValue != .direct else { return }
+            lastActiveProxyModeRaw = newValue.rawValue
+            objectWillChange.send()
+        }
+    }
+
+    public var customPinnedProxyGroups: [String] {
+        guard !pinnedProxyGroupsJSON.isEmpty,
+              let data = pinnedProxyGroupsJSON.data(using: .utf8),
+              let arr = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return arr
+    }
+
+    public func setCustomPinnedProxyGroups(_ groups: [String]) {
+        if let data = try? JSONEncoder().encode(groups),
+           let str = String(data: data, encoding: .utf8) {
+            pinnedProxyGroupsJSON = str
+            objectWillChange.send()
+        }
+    }
+
+    public func togglePinnedProxyGroup(_ groupName: String, currentEffectivePins: [String]) {
+        var pins = customPinnedProxyGroups.isEmpty ? currentEffectivePins : customPinnedProxyGroups
+        if let idx = pins.firstIndex(of: groupName) {
+            pins.remove(at: idx)
+        } else {
+            pins.insert(groupName, at: 0)
+        }
+        setCustomPinnedProxyGroups(pins)
     }
 
     public var customGateways: [String] {

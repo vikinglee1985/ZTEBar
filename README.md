@@ -4,9 +4,9 @@
 [![Swift 6](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)](https://swift.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-专为 **中兴 U30 Air** 与 **F50 Pro**（及其他兼容中兴 `goform` 原厂 Web 后台的 5G 随身 Wi-Fi）打造的纯原生 **macOS Menu Bar Extras** 状态监控与短信交互工具。无需反复打开浏览器登录 `192.168.0.1`，连上热点或插上 USB-C 线即可在顶部菜单栏一目了然掌控设备状态。
+专为 **中兴 U30 Air** 与 **F50 Pro**（及其他兼容中兴 `goform` 原厂 Web 后台的 5G 随身 Wi-Fi）打造的纯原生 **macOS Menu Bar Extras** 状态监控、SIM 切卡、Mihomo 代理控制与短信交互工具。无需反复打开浏览器登录 `192.168.0.1`，连上热点或插上 USB-C 线即可在顶部菜单栏一目了然掌控设备状态。
 
-> A lightweight, pure native **Swift + SwiftUI** macOS Menu Bar app for **ZTE U30 Air** and **F50 Pro** 5G portable Wi-Fi hotspots (Wi-Fi & USB-C auto-discovery, 4 menu bar display modes, 5G RF metrics, connected devices, and full interactive SIM SMS inbox).
+> A lightweight, pure native **Swift + SwiftUI** macOS Menu Bar app for **ZTE U30 Air** and **F50 Pro** 5G portable Wi-Fi hotspots (Wi-Fi & USB-C auto-discovery, 4 menu bar display modes, 5G RF metrics, multi-SIM switching, built-in Mihomo proxy control, connected devices, and full interactive SIM SMS inbox).
 
 ---
 
@@ -28,6 +28,15 @@
   - **网速优先**：动态信号格 + 实时下行速率（如 `↓24.6M`）
   - **极简图标**：仅显示 1 枚随信号格数动态变化的信号图标
   - 支持 **未连接时自动隐藏图标**，切回普通路由器顶部保持整洁
+  - **顶部菜单栏代理状态指示**（v2.0.0 新增）：检测到设备运行 Mihomo 时，可选显示紧凑地区国旗/直连徽标、仅非规则模式提示或隐藏
+- **内置 Mihomo（Clash Meta）代理控制**（v2.0.0 新增）
+  - 自动探测已连接设备网关上的 Mihomo REST API（默认端口 `9090`，支持自定义端口与可选 Secret 鉴权，自动绕过系统代理直连局域网）
+  - 弹窗提供「设备状态 / 代理控制」双标签页与顶部紧凑代理快捷栏，支持 **规则 / 全局 / 直连** 三模式切换及总开关
+  - 支持常用策略组置顶、嵌套出口链自动解析、紧凑双列节点选择、关键词搜索、子策略组筛选与下钻
+  - 支持策略组批量测速、单节点延迟测速、按延迟排序、切换自动清旧连接 / 一键断连接、查看订阅流量与到期日、一键刷新订阅及打开 Mihomo Web UI（可在设置中完全关闭）
+- **多卡 SIM / 网络切换与智能切卡**（v2.0.0 新增）
+  - 自动适配 **F50 Pro**（内置电信/联通 + 实体卡槽 SIM1/SIM2）与 **U30 Air**（内置电信/移动双卡），支持弹窗一键切卡与内置卡智能切卡开关
+  - 自动记忆各实体卡槽识别到的运营商名称，未激活时也可直观区分卡槽归属
 - **Wi-Fi & USB-C 双通道自动识别 + 双机切换**
   - 监听系统网络变化，自动探测活跃网卡网关（支持手动添加自定义网关）
   - 同时连接 U30 Air 与 F50 Pro 时，可在弹窗顶部一键切换查看
@@ -46,7 +55,7 @@
 - **纯原生体验与隐私安全**
   - 纯 Swift 6 + SwiftUI 编译，零第三方依赖，不占 Dock 栏
   - 智能自适应省电轮询：弹窗展开 2 秒刷新，收起降频，断连自动休眠
-  - 免密即可读取基础状态、网速与 5G 射频参数；后台密码安全存储于 **macOS Keychain 钥匙串**，支持中兴原厂 SHA-256（含 `LD`/`RD` 与 `AD` 签名）及 Base64 鉴权
+  - 免密即可读取基础状态、网速与 5G 射频参数；设备后台密码与 Mihomo API Secret 统一安全存储于 **macOS Keychain 钥匙串保险库**（含内存缓存，避免轮询和双机切换重复弹窗），支持中兴原厂 SHA-256（含 `LD`/`RD` 与 `AD` 签名）及 Base64 鉴权
   - 局域网直连网关（自动绕过系统代理设置，本地数据不上传任何第三方服务器）
   - 支持 U30 Air 低电量提醒与新短信 macOS 系统通知、开机自启动
 
@@ -56,7 +65,7 @@
 
 ### 方式一：直接下载安装包（推荐）
 
-前往 [Releases](https://github.com/vikinglee1985/ZTEBar/releases) 下载最新的 `ZTEBar-1.0.0.dmg`，打开后将 `ZTEBar.app` 拖入「应用程序」文件夹即可运行。
+前往 [Releases](https://github.com/vikinglee1985/ZTEBar/releases) 下载最新的 `ZTEBar-2.0.0.dmg`，打开后将 `ZTEBar.app` 拖入「应用程序」文件夹即可运行。完整版本变更请查看 [CHANGELOG.md](CHANGELOG.md)。
 
 > **首次打开提示说明**：由于应用采用本地 ad-hoc 签名（未经过 Apple Developer 公证），首次启动如遇 macOS 提示「无法验证开发者」，请右键点击 `ZTEBar.app` 选择「打开」，或在「系统设置 → 隐私与安全性」中点击「仍要打开」。
 

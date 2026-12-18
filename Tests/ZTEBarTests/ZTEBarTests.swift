@@ -116,4 +116,159 @@ struct ZTEBarTests {
         let date = cal.date(from: comps)!
         #expect(CryptoHelpers.formatZTESendSMSTime(date, timeZone: tz) == "26;12;17;00;52;09;+8")
     }
+
+    @Test("Mihomo proxies parsing, chain resolution, and flag badge extraction")
+    func mihomoProxiesAndChainResolution() throws {
+        let json = """
+        {
+          "proxies": {
+            "GLOBAL": {
+              "name": "GLOBAL",
+              "type": "Selector",
+              "now": "🚀 手动选择",
+              "all": ["DIRECT", "🚀 手动选择", "🤖 ChatGPT", "🇯🇵 日本节点", "日本 01"]
+            },
+            "🚀 手动选择": {
+              "name": "🚀 手动选择",
+              "type": "Selector",
+              "now": "🇯🇵 日本节点",
+              "all": ["🇯🇵 日本节点", "🇭🇰 香港节点", "日本 01"]
+            },
+            "🤖 ChatGPT": {
+              "name": "🤖 ChatGPT",
+              "type": "Selector",
+              "now": "🇺🇸 美国 01",
+              "all": ["🇺🇸 美国 01", "🚀 手动选择"]
+            },
+            "🇯🇵 日本节点": {
+              "name": "🇯🇵 日本节点",
+              "type": "URLTest",
+              "now": "日本 01",
+              "all": ["日本 01"]
+            },
+            "日本 01": {
+              "name": "日本 01",
+              "type": "AnyTLS",
+              "history": [{"delay": 48}]
+            },
+            "🇺🇸 美国 01": {
+              "name": "🇺🇸 美国 01",
+              "type": "AnyTLS",
+              "history": [{"delay": 182}]
+            }
+          }
+        }
+        """
+
+        let parsed = try #require(MihomoAPIClient.parseProxiesResponse(Data(json.utf8)))
+        #expect(parsed.orderedGroupNames == ["🚀 手动选择", "🤖 ChatGPT", "🇯🇵 日本节点", "GLOBAL"])
+
+        let snap = MihomoSnapshot(
+            host: "192.168.0.1",
+            port: 9090,
+            version: "v1.19.10",
+            mode: .rule,
+            proxiesByName: parsed.proxiesByName,
+            orderedGroupNames: parsed.orderedGroupNames,
+            providers: [],
+            updatedAt: Date()
+        )
+
+        #expect(snap.primaryGroupName == "🚀 手动选择")
+        #expect(snap.primaryExitChain == ["🚀 手动选择", "🇯🇵 日本节点", "日本 01"])
+        #expect(snap.resolvedExitNode(for: "🚀 手动选择")?.latestDelay == 48)
+        #expect(snap.primaryMenuBarBadge == "🇯🇵")
+        #expect(MihomoFlagHelper.extractRegionFlag(from: "香港 IPLC 01") == "🇭🇰")
+        #expect(MihomoFlagHelper.extractRegionFlag(from: "🇺🇸 美国 01") == "🇺🇸")
+    }
+
+    @Test("Mihomo providers parsing and subscription info calculation")
+    func mihomoProvidersParsing() throws {
+        let json = """
+        {
+          "providers": {
+            "default": {
+              "name": "default",
+              "vehicleType": "Compatible",
+              "proxies": []
+            },
+            "provider1": {
+              "name": "provider1",
+              "vehicleType": "HTTP",
+              "updatedAt": "2026-12-17T10:00:00Z",
+              "proxies": [{"name": "HK-01", "type": "AnyTLS"}, {"name": "JP-01", "type": "AnyTLS"}],
+              "subscriptionInfo": {
+                "Upload": 1073741824,
+                "Download": 2147483648,
+                "Total": 10737418240,
+                "Expire": 1800000000
+              }
+            }
+          }
+        }
+        """
+
+        let providers = try #require(MihomoAPIClient.parseProvidersResponse(Data(json.utf8)))
+        #expect(providers.count == 1)
+        let p = try #require(providers.first)
+        #expect(p.name == "provider1")
+        #expect(p.nodeCount == 2)
+        #expect(p.isUpdatable == true)
+
+        let sub = try #require(p.subscriptionInfo)
+        #expect(sub.usedBytes == 3_221_225_472)
+        #expect(sub.total == 10_737_418_240)
+        #expect(sub.usageRatio > 0.29 && sub.usageRatio < 0.31)
+        #expect(sub.expireDateText != nil)
+    }
+
+    @Test("Mihomo path segment encoding handles emoji, spaces, and slashes safely")
+    func mihomoPathEncoding() {
+        let encoded = MihomoAPIClient.encodePathSegment("🚀 手动选择/A")
+        #expect(!encoded.contains(" "))
+        #expect(!encoded.contains("/"))
+        #expect(encoded.contains("%2F"))
+    }
+
+    @Test("SIM switch capability detection for F50 Pro (2 built-in + 2 physical) and U30 Air (2 built-in)")
+    func simSwitchCapabilities() throws {
+        // Real F50 Pro B28 capability payload with live SIM1 carrier + remembered SIM2 carrier
+        let f50Sim = try #require(SIMSwitchInfo.build(
+            dualSimSupport: "1",
+            simSlot: "11",
+            smartSwitch: "1",
+            supportPSim: "1",
+            supportESimCM: "0",
+            supportESimCT: "1",
+            supportESimCU: "1",
+            deviceKind: .f50Pro,
+            currentCarrier: "中国电信",
+            rememberedCarriers: ["12": "中国移动"]
+        ))
+        #expect(f50Sim.builtInOptions.map(\.id) == ["1", "2"])
+        #expect(f50Sim.builtInOptions.map(\.shortTitle) == ["中国电信", "中国联通"])
+        #expect(f50Sim.physicalOptions.map(\.id) == ["11", "12"])
+        #expect(f50Sim.physicalOptions.map(\.shortTitle) == ["SIM1 · 电信", "SIM2 · 移动"])
+        #expect(f50Sim.currentOption?.title == "卡槽 SIM1 · 中国电信")
+        #expect(f50Sim.isCurrentPhysical == true)
+        #expect(f50Sim.smartSwitchEnabled == true)
+
+        // Real U30 Air B33 capability payload (firmware returns "0" for unsupported is_support_* flags, dual_sim_support=1)
+        let u30Sim = try #require(SIMSwitchInfo.build(
+            dualSimSupport: "1",
+            simSlot: "1",
+            smartSwitch: "0",
+            supportPSim: "0",
+            supportESimCM: "0",
+            supportESimCT: "0",
+            supportESimCU: "0",
+            deviceKind: .u30Air,
+            currentCarrier: "中国移动"
+        ))
+        #expect(u30Sim.builtInOptions.map(\.id) == ["0", "1"])
+        #expect(u30Sim.builtInOptions.map(\.shortTitle) == ["中国电信", "中国移动"])
+        #expect(u30Sim.physicalOptions.isEmpty)
+        #expect(u30Sim.currentOption?.title == "内置中国移动")
+        #expect(u30Sim.isCurrentPhysical == false)
+    }
 }
