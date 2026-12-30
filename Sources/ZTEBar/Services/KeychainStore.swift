@@ -1,25 +1,33 @@
+import CryptoKit
 import Foundation
-import Security
+import IOKit
 
-/// Stores all device router passwords & Mihomo API secrets inside a single unified Keychain vault item
-/// backed by an in-memory cache so polling and switching between U30 Air / F50 Pro never repeatedly prompt macOS Keychain.
+/// Stores all device router passwords & Mihomo API secrets in an AES-256-GCM encrypted local vault
+/// (`~/Library/Application Support/ZTEBar/credentials.enc`, POSIX 0600) bound to this Mac's hardware UUID.
+/// Completely avoids macOS Keychain ACL prompts across ad-hoc rebuilds and multi-device switching.
 public final class KeychainStore: @unchecked Sendable {
     public static let shared = KeychainStore()
-
-    private let vaultService = "com.vikinglee.ZTEBar.credentials-vault"
-    private let vaultAccount = "default"
-    private let legacyRouterService = "com.vikinglee.ZTEBar.router-admin"
-    private let legacyMihomoService = "com.vikinglee.ZTEBar.mihomo-secret"
 
     private struct VaultPayload: Codable {
         var routerPasswords: [String: String] = [:]
         var mihomoSecrets: [String: String] = [:]
     }
 
+    private let storageURL: URL
     private let lock = NSLock()
     private var cachedVault: VaultPayload?
 
-    private init() {}
+    public init(storageURL: URL? = nil) {
+        if let storageURL {
+            self.storageURL = storageURL
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+            self.storageURL = appSupport
+                .appendingPathComponent("ZTEBar", isDirectory: true)
+                .appendingPathComponent("credentials.enc")
+        }
+    }
 
     // MARK: - Router Admin Password
 
@@ -89,125 +97,90 @@ public final class KeychainStore: @unchecked Sendable {
         }
     }
 
-    // MARK: - Unified Vault Persistence & One-Time Legacy Migration
+    // MARK: - AES-256-GCM Encrypted Persistence
 
     private func loadVaultLocked() -> VaultPayload {
         if let cached = cachedVault {
             return cached
         }
 
-        if let rawData = readRawItem(service: vaultService, account: vaultAccount),
-           let decoded = try? JSONDecoder().decode(VaultPayload.self, from: rawData) {
+        if let encryptedData = try? Data(contentsOf: storageURL),
+           !encryptedData.isEmpty,
+           let decrypted = decrypt(encryptedData),
+           let decoded = try? JSONDecoder().decode(VaultPayload.self, from: decrypted) {
             cachedVault = decoded
             return decoded
         }
 
-        // First launch on unified vault: migrate any legacy per-device items once and clean them up
-        var migrated = VaultPayload()
-        var foundLegacy = false
-
-        for account in listAccounts(service: legacyRouterService) {
-            if let data = readRawItem(service: legacyRouterService, account: account),
-               let pw = String(data: data, encoding: .utf8), !pw.isEmpty {
-                migrated.routerPasswords[account] = pw
-                foundLegacy = true
-            }
-        }
-        for account in listAccounts(service: legacyMihomoService) {
-            if let data = readRawItem(service: legacyMihomoService, account: account),
-               let secret = String(data: data, encoding: .utf8), !secret.isEmpty {
-                migrated.mihomoSecrets[account] = secret
-                foundLegacy = true
-            }
-        }
-
-        if foundLegacy {
-            if persistVaultLocked(migrated) {
-                for account in migrated.routerPasswords.keys {
-                    deleteRawItem(service: legacyRouterService, account: account)
-                }
-                for account in migrated.mihomoSecrets.keys {
-                    deleteRawItem(service: legacyMihomoService, account: account)
-                }
-            }
-        } else {
-            cachedVault = migrated
-        }
-        return migrated
+        let empty = VaultPayload()
+        cachedVault = empty
+        return empty
     }
 
     @discardableResult
     private func persistVaultLocked(_ vault: VaultPayload) -> Bool {
         cachedVault = vault
-        guard let data = try? JSONEncoder().encode(vault) else {
+        do {
+            let dir = storageURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            let plaintext = try JSONEncoder().encode(vault)
+            guard let ciphertext = encrypt(plaintext) else {
+                return false
+            }
+            try ciphertext.write(to: storageURL, options: [.atomic])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storageURL.path)
+            return true
+        } catch {
             return false
         }
-        return writeRawItem(data, service: vaultService, account: vaultAccount)
     }
 
-    // MARK: - Low-Level Security.framework Helpers
+    private func deriveHardwareKey() -> SymmetricKey {
+        let machineID = Self.hardwarePlatformUUID() ?? "\(NSUserName())@\(ProcessInfo.processInfo.hostName)"
+        let ikm = SymmetricKey(data: Data(machineID.utf8))
+        let salt = Data("com.vikinglee.ZTEBar.local-vault.salt.v1".utf8)
+        let info = Data("ZTEBar-AES256GCM-Credentials".utf8)
+        return HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: ikm,
+            salt: salt,
+            info: info,
+            outputByteCount: 32
+        )
+    }
 
-    private func readRawItem(service: String, account: String) -> Data? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else {
+    private func encrypt(_ plaintext: Data) -> Data? {
+        let key = deriveHardwareKey()
+        guard let sealed = try? AES.GCM.seal(plaintext, using: key) else {
             return nil
         }
-        return data
+        return sealed.combined
     }
 
-    @discardableResult
-    private func writeRawItem(_ data: Data, service: String, account: String) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        let attributes: [String: Any] = [
-            kSecValueData as String: data
-        ]
-
-        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if updateStatus == errSecSuccess {
-            return true
+    private func decrypt(_ combined: Data) -> Data? {
+        let key = deriveHardwareKey()
+        guard let box = try? AES.GCM.SealedBox(combined: combined) else {
+            return nil
         }
-        if updateStatus == errSecItemNotFound {
-            var addQuery = query
-            addQuery[kSecValueData as String] = data
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
-        }
-        return false
+        return try? AES.GCM.open(box, using: key)
     }
 
-    private func deleteRawItem(service: String, account: String) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        SecItemDelete(query as CFDictionary)
-    }
-
-    private func listAccounts(service: String) -> [String] {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecReturnAttributes as String: true,
-            kSecMatchLimit as String: kSecMatchLimitAll
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let items = result as? [[String: Any]] else {
-            return []
+    private static func hardwarePlatformUUID() -> String? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        guard let prop = IORegistryEntryCreateCFProperty(
+            service,
+            "IOPlatformUUID" as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() as? String else {
+            return nil
         }
-        return items.compactMap { $0[kSecAttrAccount as String] as? String }.sorted()
+        let trimmed = prop.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 }

@@ -107,15 +107,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
 
         if let device = monitor.activeDevice {
-            let fraction = Double(device.rf.signalBars) / 5.0
-            let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-            let img = NSImage(
-                systemSymbolName: "cellularbars",
-                variableValue: fraction,
-                accessibilityDescription: "Signal"
-            )?.withSymbolConfiguration(symbolConfig)
-            img?.isTemplate = true
-            button.image = img
+            button.image = SignalIconRenderer.menuBarImage(bars: device.rf.signalBars)
 
             var text: String
             switch settings.menuBarDisplayStyle {

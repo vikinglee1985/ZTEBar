@@ -24,6 +24,33 @@ public enum MenuBarDisplayStyle: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum RouterPasswordPersistenceMode: Equatable, Sendable {
+    /// Do not save password anywhere; rely solely on router's own session timeout.
+    case sessionOnly
+    /// Remember password in memory only for current app run; never persist to disk or auto-login in background.
+    case memoryOnly
+    /// Permanently persist in local AES-256-GCM vault and auto-login when router session expires.
+    case permanentAutoLogin
+
+    public static func resolve(savePassword: Bool, autoLogin: Bool) -> RouterPasswordPersistenceMode {
+        if savePassword && autoLogin {
+            return .permanentAutoLogin
+        } else if savePassword {
+            return .memoryOnly
+        } else {
+            return .sessionOnly
+        }
+    }
+
+    public var shouldPersistToDisk: Bool {
+        self == .permanentAutoLogin
+    }
+
+    public var shouldAutoLogin: Bool {
+        self == .permanentAutoLogin
+    }
+}
+
 @MainActor
 public final class AppSettings: ObservableObject {
     @AppStorage("menuBarDisplayStyle") public var menuBarDisplayStyleRaw: String = MenuBarDisplayStyle.compactWithSpeed.rawValue
@@ -35,6 +62,38 @@ public final class AppSettings: ObservableObject {
     @AppStorage("notifyNewSMS") public var notifyNewSMS: Bool = true
     @AppStorage("customGatewaysCSV") public var customGatewaysCSV: String = "192.168.0.1"
     @AppStorage("selectedDeviceID") public var selectedDeviceID: String = ""
+
+    // MARK: - v2.0.2 Router Password Persistence & Auto-Login Settings
+    @AppStorage("saveRouterPassword") public var saveRouterPassword: Bool = false
+    @AppStorage("autoLoginRouter") public var autoLoginRouter: Bool = false
+
+    public var routerPasswordPersistenceMode: RouterPasswordPersistenceMode {
+        RouterPasswordPersistenceMode.resolve(
+            savePassword: saveRouterPassword,
+            autoLogin: autoLoginRouter
+        )
+    }
+
+    public var shouldPersistAndAutoLoginRouter: Bool {
+        routerPasswordPersistenceMode.shouldAutoLogin
+    }
+
+    public func setSaveRouterPassword(_ enabled: Bool) {
+        saveRouterPassword = enabled
+        if !enabled && autoLoginRouter {
+            autoLoginRouter = false
+        }
+        objectWillChange.send()
+    }
+
+    public func setAutoLoginRouter(_ enabled: Bool) {
+        if enabled && !saveRouterPassword {
+            autoLoginRouter = false
+        } else {
+            autoLoginRouter = enabled
+        }
+        objectWillChange.send()
+    }
 
     // MARK: - v2.0.0 Mihomo Proxy Control Settings
     @AppStorage("enableProxyControl") public var enableProxyControl: Bool = true

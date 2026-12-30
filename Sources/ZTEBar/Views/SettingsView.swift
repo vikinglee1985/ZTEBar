@@ -47,7 +47,7 @@ public struct SettingsView: View {
                 .tabItem { Label("接口诊断", systemImage: "stethoscope") }
         }
         .padding(16)
-        .frame(width: 560, height: 470)
+        .frame(width: 560, height: 500)
         .onAppear {
             uiState.savedAccounts = monitor.keychain.allSavedAccounts()
             uiState.savedMihomoAccounts = monitor.keychain.allSavedMihomoAccounts()
@@ -117,13 +117,42 @@ public struct SettingsView: View {
         .formStyle(.grouped)
     }
 
-    // MARK: - Tab 2: Devices & Keychain Passwords
+    // MARK: - Tab 2: Devices & Router Login Passwords
+
+    private var selectedTargetDevice: ZTEDeviceSnapshot? {
+        monitor.devices.first(where: { $0.id == uiState.selectedTargetDeviceID }) ?? monitor.activeDevice
+    }
+
+    private var loginActionButtonTitle: String {
+        if uiState.isVerifyingPassword {
+            return "登录验证中…"
+        }
+        switch settings.routerPasswordPersistenceMode {
+        case .permanentAutoLogin:
+            return "验证并永久保存"
+        case .memoryOnly:
+            return "登录（仅本次运行暂存）"
+        case .sessionOnly:
+            return "仅本次登录"
+        }
+    }
+
+    private var passwordPolicyDescription: String {
+        switch settings.routerPasswordPersistenceMode {
+        case .sessionOnly:
+            return "不勾选则仅登录当前设备会话，不保存密码，将按路由器后台超时周期自动失效。"
+        case .memoryOnly:
+            return "仅勾选「保存登录密码」但未勾选「自动登录」：密码不会永久写入磁盘，仅暂存于本次运行内存，会话仍按设备超时周期失效；退出应用后自动清除。"
+        case .permanentAutoLogin:
+            return "已同时勾选「保存登录密码」与「自动登录」：密码将使用本机 AES-256-GCM 永久加密保存，设备会话失效或切换热点时自动重登。"
+        }
+    }
 
     private var devicesAndAuthTab: some View {
         Form {
-            Section("配置设备后台密码（安全存储于 macOS 钥匙串）") {
+            Section("设备后台登录与密码管理") {
                 if monitor.devices.isEmpty {
-                    Text("当前未检测到在线设备。连接 U30 Air 或 F50 Pro 后可在此一键验证并保存该设备的后台密码。")
+                    Text("当前未检测到在线设备。连接 U30 Air 或 F50 Pro 后可在此登录设备后台。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -134,28 +163,83 @@ public struct SettingsView: View {
                     }
 
                     SecureField("输入 Web 后台管理密码（默认通常为 admin）", text: $uiState.passwordInput)
+                }
 
-                    HStack {
-                        Button(uiState.isVerifyingPassword ? "验证中…" : "验证并保存到钥匙串") {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 18) {
+                        Toggle("保存登录密码", isOn: Binding(
+                            get: { settings.saveRouterPassword },
+                            set: { newValue in
+                                settings.setSaveRouterPassword(newValue)
+                                if !newValue {
+                                    monitor.clearSessionPasswords()
+                                }
+                            }
+                        ))
+                        .toggleStyle(.checkbox)
+
+                        Toggle("自动登录", isOn: Binding(
+                            get: { settings.autoLoginRouter },
+                            set: { newValue in
+                                settings.setAutoLoginRouter(newValue)
+                            }
+                        ))
+                        .toggleStyle(.checkbox)
+                        .disabled(!settings.saveRouterPassword)
+                    }
+
+                    Text(passwordPolicyDescription)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let target = selectedTargetDevice {
+                    HStack(spacing: 8) {
+                        Button(loginActionButtonTitle) {
                             verifyAndSaveSelectedDevice()
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(uiState.passwordInput.isEmpty || uiState.isVerifyingPassword)
 
-                        if let msg = uiState.loginStatusMessage {
-                            Text(msg)
-                                .font(.caption)
-                                .foregroundStyle(uiState.loginStatusIsError ? .red : .green)
-                                .lineLimit(2)
+                        if settings.routerPasswordPersistenceMode == .memoryOnly,
+                           monitor.hasSessionPassword(for: target.id),
+                           target.authState != .authenticated {
+                            Button("用暂存密码重登") {
+                                reloginSelectedDeviceWithSessionPassword()
+                            }
+                            .disabled(uiState.isVerifyingPassword)
                         }
+
+                        if target.authState == .authenticated, !settings.shouldPersistAndAutoLoginRouter {
+                            Button("注销当前会话") {
+                                Task {
+                                    await monitor.logoutSession(for: target.id, host: target.host)
+                                    uiState.loginStatusIsError = false
+                                    uiState.loginStatusMessage = "已注销当前会话"
+                                }
+                            }
+                            .disabled(uiState.isVerifyingPassword)
+                        }
+                    }
+
+                    if let msg = uiState.loginStatusMessage {
+                        Text(msg)
+                            .font(.caption)
+                            .foregroundStyle(uiState.loginStatusIsError ? .red : .green)
+                            .lineLimit(2)
                     }
                 }
 
                 if !uiState.savedAccounts.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("钥匙串中已保存的设备凭据")
+                        Text("已永久加密保存的设备凭据")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        if !settings.shouldPersistAndAutoLoginRouter {
+                            Text("当前未同时开启「保存登录密码」与「自动登录」，以上凭据不会用于自动登录（同时勾选上方两项后立即生效，或点击右侧删除）。")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
                         ForEach(uiState.savedAccounts, id: \.self) { account in
                             HStack {
                                 Label(account, systemImage: "key.horizontal.fill")
@@ -216,7 +300,7 @@ public struct SettingsView: View {
 
                     if !uiState.savedMihomoAccounts.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("钥匙串中已保存的 Mihomo Secret")
+                            Text("已加密保存的 Mihomo Secret")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             ForEach(uiState.savedMihomoAccounts, id: \.self) { account in
@@ -273,9 +357,10 @@ public struct SettingsView: View {
     }
 
     private func verifyAndSaveSelectedDevice() {
-        guard let target = monitor.devices.first(where: { $0.id == uiState.selectedTargetDeviceID }) ?? monitor.activeDevice else {
+        guard let target = selectedTargetDevice else {
             return
         }
+        let persistenceMode = settings.routerPasswordPersistenceMode
         uiState.isVerifyingPassword = true
         uiState.loginStatusMessage = nil
 
@@ -283,21 +368,53 @@ public struct SettingsView: View {
             let result = await monitor.saveAndVerifyPassword(uiState.passwordInput, for: target.id, host: target.host)
             uiState.isVerifyingPassword = false
             uiState.savedAccounts = monitor.keychain.allSavedAccounts()
-            switch result {
-            case .authenticated:
-                uiState.passwordInput = ""
-                uiState.loginStatusIsError = false
-                uiState.loginStatusMessage = "验证成功，已存入钥匙串并解锁完整数据！"
-            case .invalidPassword(let reason):
+            handleLoginResult(result, mode: persistenceMode, clearInput: true)
+        }
+    }
+
+    private func reloginSelectedDeviceWithSessionPassword() {
+        guard let target = selectedTargetDevice else { return }
+        let persistenceMode = settings.routerPasswordPersistenceMode
+        uiState.isVerifyingPassword = true
+        uiState.loginStatusMessage = nil
+
+        Task {
+            let result = await monitor.reloginWithSessionPassword(for: target.id, host: target.host)
+            uiState.isVerifyingPassword = false
+            uiState.savedAccounts = monitor.keychain.allSavedAccounts()
+            if let result {
+                handleLoginResult(result, mode: persistenceMode, clearInput: false)
+            } else {
                 uiState.loginStatusIsError = true
-                uiState.loginStatusMessage = reason
-            case .accountLocked:
-                uiState.loginStatusIsError = true
-                uiState.loginStatusMessage = "连续输错次数过多，路由器后台已临时锁定"
-            case .unauthenticated:
-                uiState.loginStatusIsError = true
-                uiState.loginStatusMessage = "无法连接到设备后台"
+                uiState.loginStatusMessage = "未找到本次运行的暂存密码，请重新输入"
             }
+        }
+    }
+
+    private func handleLoginResult(_ result: AuthState, mode: RouterPasswordPersistenceMode, clearInput: Bool) {
+        switch result {
+        case .authenticated:
+            if clearInput {
+                uiState.passwordInput = ""
+            }
+            uiState.loginStatusIsError = false
+            switch mode {
+            case .permanentAutoLogin:
+                uiState.loginStatusMessage = "登录成功，已永久加密保存并开启自动登录！"
+            case .memoryOnly:
+                uiState.loginStatusMessage = "登录成功（密码仅暂存于本次运行内存，会话按设备超时失效）"
+            case .sessionOnly:
+                uiState.loginStatusMessage = "登录成功（未保存密码，将按设备后台超时周期自动失效）"
+            }
+        case .invalidPassword(let reason):
+            uiState.loginStatusIsError = true
+            uiState.loginStatusMessage = reason
+        case .accountLocked:
+            uiState.loginStatusIsError = true
+            uiState.loginStatusMessage = "连续输错次数过多，路由器后台已临时锁定"
+        case .unauthenticated:
+            uiState.loginStatusIsError = true
+            uiState.loginStatusMessage = "无法连接到设备后台"
         }
     }
 

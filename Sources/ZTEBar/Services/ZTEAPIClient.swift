@@ -18,8 +18,13 @@ public enum ZTEClientError: Error, LocalizedError, Sendable {
 
 public actor ZTEAPIClient {
     private var sessions: [String: URLSession] = [:]
-    /// Prevents hammering ZTE's 5-attempt login lockout with a known-wrong password.
+    /// Tracks which device was last seen on each gateway IP (e.g. U30 Air vs F50 Pro sharing 192.168.0.1)
+    /// so switching devices immediately clears stale cookies.
+    private var lastDeviceIDByHost: [String: String] = [:]
+    /// Prevents hammering ZTE's 5-attempt login lockout after consecutive genuine bad-password responses.
     private var failedPasswordFingerprints: [String: String] = [:]
+    private var consecutiveBadPasswordCounts: [String: Int] = [:]
+    private var transientRetryAfter: [String: Date] = [:]
     private var lastLoginFailureState: [String: AuthState] = [:]
 
     public init() {}
@@ -27,13 +32,33 @@ public actor ZTEAPIClient {
     public func clearLoginFailure(for deviceID: String, host: String) {
         failedPasswordFingerprints.removeValue(forKey: deviceID)
         failedPasswordFingerprints.removeValue(forKey: host)
+        consecutiveBadPasswordCounts.removeValue(forKey: deviceID)
+        consecutiveBadPasswordCounts.removeValue(forKey: host)
+        transientRetryAfter.removeValue(forKey: deviceID)
+        transientRetryAfter.removeValue(forKey: host)
         lastLoginFailureState.removeValue(forKey: deviceID)
         lastLoginFailureState.removeValue(forKey: host)
+    }
+
+    public func clearAllLoginFailures() {
+        failedPasswordFingerprints.removeAll()
+        consecutiveBadPasswordCounts.removeAll()
+        transientRetryAfter.removeAll()
+        lastLoginFailureState.removeAll()
     }
 
     public func resetSession(for host: String) {
         sessions[host]?.invalidateAndCancel()
         sessions.removeValue(forKey: host)
+        lastDeviceIDByHost.removeValue(forKey: host)
+    }
+
+    private func clearCookies(for host: String) {
+        guard let storage = sessions[host]?.configuration.httpCookieStorage,
+              let cookies = storage.cookies else { return }
+        for cookie in cookies {
+            storage.deleteCookie(cookie)
+        }
     }
 
     private func session(for host: String) -> URLSession {
@@ -106,6 +131,14 @@ public actor ZTEAPIClient {
         let stableSuffix = primarySSID ?? host
         let deviceID = "\(kind.shortLabel)-\(stableSuffix)"
 
+        // If a different physical device now occupies this gateway IP (e.g. switched U30 Air <-> F50 Pro on 192.168.0.1),
+        // flush stale cookies and reset any cached login failure state immediately.
+        if let previousID = lastDeviceIDByHost[host], previousID != deviceID {
+            clearCookies(for: host)
+            clearLoginFailure(for: deviceID, host: host)
+        }
+        lastDeviceIDByHost[host] = deviceID
+
         // Step 1b: Fetch Unisoc/ZXIC ZTE RF details (`network_information,Lte_ca_status`) — works even unauthenticated on U30 Air / F50 Pro
         if let netInfo = try? await getCmdMap(host: host, cmds: ["network_information", "Lte_ca_status"], timeout: 2.2) {
             for (k, v) in netInfo {
@@ -123,7 +156,9 @@ public actor ZTEAPIClient {
         if authState != .authenticated, let password = passwordLookup(deviceID, host), !password.isEmpty {
             let fingerprint = CryptoHelpers.sha256Upper(password)
             if failedPasswordFingerprints[deviceID] == fingerprint {
-                authState = lastLoginFailureState[deviceID] ?? .invalidPassword("密码错误，请在设置中更新")
+                authState = lastLoginFailureState[deviceID] ?? .invalidPassword("后台密码错误")
+            } else if let retryAfter = transientRetryAfter[deviceID], Date() < retryAfter {
+                authState = lastLoginFailureState[deviceID] ?? .unauthenticated
             } else {
                 let loginResult = await performLogin(
                     host: host,
@@ -136,11 +171,26 @@ public actor ZTEAPIClient {
                 authState = loginResult
                 switch loginResult {
                 case .authenticated:
-                    failedPasswordFingerprints.removeValue(forKey: deviceID)
-                    lastLoginFailureState.removeValue(forKey: deviceID)
-                case .invalidPassword, .accountLocked:
+                    clearLoginFailure(for: deviceID, host: host)
+                case .accountLocked:
                     failedPasswordFingerprints[deviceID] = fingerprint
                     lastLoginFailureState[deviceID] = loginResult
+                case .invalidPassword(let reason):
+                    lastLoginFailureState[deviceID] = loginResult
+                    if reason == "后台密码错误" {
+                        let count = (consecutiveBadPasswordCounts[deviceID] ?? 0) + 1
+                        consecutiveBadPasswordCounts[deviceID] = count
+                        // Require 2 consecutive verified bad-password responses before latching,
+                        // preventing a single transient Wi-Fi switch race from permanently blocking login.
+                        if count >= 2 {
+                            failedPasswordFingerprints[deviceID] = fingerprint
+                        } else {
+                            transientRetryAfter[deviceID] = Date().addingTimeInterval(3)
+                        }
+                    } else {
+                        // Transient failure (e.g. duplicateUser / session conflict / booting): brief cooldown, never permanent latch
+                        transientRetryAfter[deviceID] = Date().addingTimeInterval(12)
+                    }
                 case .unauthenticated:
                     break
                 }
@@ -234,15 +284,23 @@ public actor ZTEAPIClient {
         waInnerVersion: String,
         crVersion: String
     ) async -> AuthState {
-        // Compute AD signature if version & RD are available
-        let ad: String? = (!rd.isEmpty && (!waInnerVersion.isEmpty || !crVersion.isEmpty))
-            ? CryptoHelpers.computeAD(waInnerVersion: waInnerVersion, crVersion: crVersion, rd: rd)
-            : nil
+        // Clear any leftover session cookies from a previous router or expired session before logging in.
+        clearCookies(for: host)
+
+        // Fetch a fresh LD immediately prior to LOGIN (matching ZTE official `service.js`: `T_({nv:"LD"}).LD`).
+        // Note: ZTE official `service.js` explicitly omits `AD` on `LOGIN`.
+        let freshLD: String
+        if let ldMap = try? await getCmdMap(host: host, cmds: ["LD"], timeout: 2.5),
+           let latest = ldMap["LD"]?.stringValue, !latest.isEmpty {
+            freshLD = latest
+        } else {
+            freshLD = ld
+        }
 
         // Primary: ZTE SHA256 v2 (used by U30 Air B33 & F50 Pro B28) when LD is present
-        if !ld.isEmpty {
-            let hashed = CryptoHelpers.loginPasswordSHA256V2(password: password, ld: ld)
-            let res = await postLogin(host: host, encodedPassword: hashed, ad: ad)
+        if !freshLD.isEmpty {
+            let hashed = CryptoHelpers.loginPasswordSHA256V2(password: password, ld: freshLD)
+            let res = await postLogin(host: host, encodedPassword: hashed)
             if res == .authenticated || res == .accountLocked {
                 return res
             }
@@ -252,14 +310,14 @@ public actor ZTEAPIClient {
         }
 
         // Fallback for older firmware without LD: try Base64 first, then SHA256(Base64)
-        let b64Result = await postLogin(host: host, encodedPassword: CryptoHelpers.base64Encode(password), ad: ad)
+        let b64Result = await postLogin(host: host, encodedPassword: CryptoHelpers.base64Encode(password))
         if b64Result == .authenticated {
             return .authenticated
         }
-        return await postLogin(host: host, encodedPassword: CryptoHelpers.loginPasswordSHA256V1(password: password), ad: ad)
+        return await postLogin(host: host, encodedPassword: CryptoHelpers.loginPasswordSHA256V1(password: password))
     }
 
-    private func postLogin(host: String, encodedPassword: String, ad: String?) async -> AuthState {
+    private func postLogin(host: String, encodedPassword: String) async -> AuthState {
         guard let url = URL(string: "http://\(host)/goform/goform_set_cmd_process") else {
             return .invalidPassword("无效的网关地址")
         }
@@ -271,14 +329,11 @@ public actor ZTEAPIClient {
         request.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
         request.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
 
-        var items = [
+        let items = [
             URLQueryItem(name: "isTest", value: "false"),
             URLQueryItem(name: "goformId", value: "LOGIN"),
             URLQueryItem(name: "password", value: encodedPassword)
         ]
-        if let ad, !ad.isEmpty {
-            items.append(URLQueryItem(name: "AD", value: ad))
-        }
         var comps = URLComponents()
         comps.queryItems = items
         request.httpBody = comps.percentEncodedQuery?.data(using: .utf8)
@@ -568,7 +623,7 @@ public actor ZTEAPIClient {
 
         if preMap["loginfo"]?.stringValue != "ok" {
             guard let password, !password.isEmpty else {
-                throw ZTEClientError.networkError("请先在设置中登录后台密码")
+                throw ZTEClientError.networkError("后台登录会话已过期或未登录，请在设置中登录")
             }
             let auth = await performLogin(
                 host: host,

@@ -30,6 +30,10 @@ public final class DeviceMonitor: ObservableObject {
     private var pollingTask: Task<Void, Never>?
     private var refreshInFlight = false
     private var cancellables: Set<AnyCancellable> = []
+    /// In-memory-only passwords used when "保存登录密码" is enabled without "自动登录".
+    /// Never written to disk and cleared automatically when the app quits.
+    private var sessionPasswords: [String: String] = [:]
+    private var lastAutoLoginEnabled: Bool = false
 
     public init(
         settings: AppSettings,
@@ -41,6 +45,7 @@ public final class DeviceMonitor: ObservableObject {
         self.apiClient = apiClient
         self.mihomoClient = mihomoClient
         self.keychain = keychain
+        self.lastAutoLoginEnabled = settings.shouldPersistAndAutoLoginRouter
         observeSettings()
     }
 
@@ -78,6 +83,7 @@ public final class DeviceMonitor: ObservableObject {
 
         discovery.startMonitoring { [weak self] in
             Task { @MainActor [weak self] in
+                await self?.apiClient.clearAllLoginFailures()
                 await self?.refreshNow()
             }
         }
@@ -98,7 +104,7 @@ public final class DeviceMonitor: ObservableObject {
         objectWillChange.send()
     }
 
-    public func refreshNow() async {
+    public func refreshNow(forceRetryAuth: Bool = false) async {
         guard !refreshInFlight else { return }
         refreshInFlight = true
         isScanning = true
@@ -106,10 +112,14 @@ public final class DeviceMonitor: ObservableObject {
             refreshInFlight = false
             isScanning = false
         }
+        if forceRetryAuth {
+            await apiClient.clearAllLoginFailures()
+        }
 
         let gateways = discovery.discoverCandidateGateways(customHosts: settings.customGateways)
         let keychainRef = self.keychain
         let clientRef = self.apiClient
+        let allowAutoLogin = settings.shouldPersistAndAutoLoginRouter
         let rememberedCarrierSnapshot = settings.allRememberedSlotCarriers()
 
         var found: [ZTEDeviceSnapshot] = []
@@ -122,7 +132,8 @@ public final class DeviceMonitor: ObservableObject {
                             rememberedCarrierSnapshot[deviceID] ?? [:]
                         },
                         passwordLookup: { deviceID, host in
-                            keychainRef.password(for: deviceID) ?? keychainRef.password(for: host)
+                            guard allowAutoLogin else { return nil }
+                            return keychainRef.password(for: deviceID) ?? keychainRef.password(for: host)
                         }
                     )
                 }
@@ -222,25 +233,61 @@ public final class DeviceMonitor: ObservableObject {
         }
     }
 
-    // MARK: - Router Keychain Actions
+    // MARK: - Router Credential Actions
+
+    public func hasSessionPassword(for deviceID: String) -> Bool {
+        sessionPasswords[deviceID] != nil
+    }
+
+    public func clearSessionPasswords() {
+        sessionPasswords.removeAll()
+        objectWillChange.send()
+    }
 
     public func saveAndVerifyPassword(_ password: String, for deviceID: String, host: String) async -> AuthState {
         await apiClient.clearLoginFailure(for: deviceID, host: host)
         let result = await apiClient.testLogin(host: host, password: password)
         if result == .authenticated {
-            keychain.savePassword(password, for: deviceID)
+            switch settings.routerPasswordPersistenceMode {
+            case .permanentAutoLogin:
+                keychain.savePassword(password, for: deviceID)
+                sessionPasswords.removeValue(forKey: deviceID)
+            case .memoryOnly:
+                sessionPasswords[deviceID] = password
+                keychain.deletePassword(for: deviceID)
+            case .sessionOnly:
+                sessionPasswords.removeValue(forKey: deviceID)
+                keychain.deletePassword(for: deviceID)
+            }
             await refreshNow()
         }
         return result
     }
 
+    public func reloginWithSessionPassword(for deviceID: String, host: String) async -> AuthState? {
+        guard let pw = sessionPasswords[deviceID], !pw.isEmpty else { return nil }
+        return await saveAndVerifyPassword(pw, for: deviceID, host: host)
+    }
+
+    public func logoutSession(for deviceID: String, host: String) async {
+        await apiClient.clearLoginFailure(for: deviceID, host: host)
+        await apiClient.resetSession(for: host)
+        await refreshNow()
+    }
+
     public func deletePassword(for account: String, host: String?) async {
         keychain.deletePassword(for: account)
+        sessionPasswords.removeValue(forKey: account)
         if let host {
             await apiClient.clearLoginFailure(for: account, host: host)
             await apiClient.resetSession(for: host)
         }
         await refreshNow()
+    }
+
+    private func autoLoginPassword(for device: ZTEDeviceSnapshot) -> String? {
+        guard settings.shouldPersistAndAutoLoginRouter else { return nil }
+        return keychain.password(for: device.id) ?? keychain.password(for: device.host)
     }
 
     // MARK: - Mihomo Actions
@@ -379,7 +426,7 @@ public final class DeviceMonitor: ObservableObject {
     // MARK: - SIM / Network Switch Actions
 
     public func switchSIMSlot(_ slot: String, on device: ZTEDeviceSnapshot) async -> String? {
-        let password = keychain.password(for: device.id) ?? keychain.password(for: device.host)
+        let password = autoLoginPassword(for: device)
         do {
             try await apiClient.setSimSlot(host: device.host, slot: slot, password: password)
             await refreshNow()
@@ -397,7 +444,7 @@ public final class DeviceMonitor: ObservableObject {
     }
 
     public func setDualSIMSmartSwitch(_ enabled: Bool, on device: ZTEDeviceSnapshot) async -> String? {
-        let password = keychain.password(for: device.id) ?? keychain.password(for: device.host)
+        let password = autoLoginPassword(for: device)
         do {
             try await apiClient.setDualSimSmartSwitch(host: device.host, enabled: enabled, password: password)
             await refreshNow()
@@ -410,7 +457,7 @@ public final class DeviceMonitor: ObservableObject {
     // MARK: - SMS Actions
 
     public func markSMSRead(messageIDs: [String], on device: ZTEDeviceSnapshot) async -> String? {
-        let password = keychain.password(for: device.id) ?? keychain.password(for: device.host)
+        let password = autoLoginPassword(for: device)
         do {
             try await apiClient.markSMSRead(host: device.host, ids: messageIDs, password: password)
             await refreshNow()
@@ -421,7 +468,7 @@ public final class DeviceMonitor: ObservableObject {
     }
 
     public func deleteSMS(messageID: String, on device: ZTEDeviceSnapshot) async -> String? {
-        let password = keychain.password(for: device.id) ?? keychain.password(for: device.host)
+        let password = autoLoginPassword(for: device)
         do {
             try await apiClient.deleteSMS(host: device.host, ids: [messageID], password: password)
             await refreshNow()
@@ -432,7 +479,7 @@ public final class DeviceMonitor: ObservableObject {
     }
 
     public func sendSMS(to number: String, body: String, on device: ZTEDeviceSnapshot) async -> String? {
-        let password = keychain.password(for: device.id) ?? keychain.password(for: device.host)
+        let password = autoLoginPassword(for: device)
         do {
             try await apiClient.sendSMS(
                 host: device.host,
@@ -453,6 +500,14 @@ public final class DeviceMonitor: ObservableObject {
             .debounce(for: .milliseconds(150), scheduler: RunLoop.main)
             .sink { [weak self] _ in
                 guard let self else { return }
+                if !self.settings.saveRouterPassword && !self.sessionPasswords.isEmpty {
+                    self.sessionPasswords.removeAll()
+                }
+                let autoLoginNow = self.settings.shouldPersistAndAutoLoginRouter
+                if autoLoginNow && !self.lastAutoLoginEnabled && self.isConnected {
+                    Task { await self.refreshNow(forceRetryAuth: true) }
+                }
+                self.lastAutoLoginEnabled = autoLoginNow
                 if !self.settings.enableProxyControl && !self.mihomoByDeviceID.isEmpty {
                     self.mihomoByDeviceID = [:]
                 } else if self.settings.enableProxyControl && self.isConnected && self.mihomoByDeviceID.isEmpty {

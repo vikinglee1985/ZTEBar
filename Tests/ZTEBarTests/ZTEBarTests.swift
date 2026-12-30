@@ -271,4 +271,71 @@ struct ZTEBarTests {
         #expect(u30Sim.currentOption?.title == "内置中国移动")
         #expect(u30Sim.isCurrentPhysical == false)
     }
+
+    @Test("5-bar signal icon renderer clamps and distinguishes 4/5 vs 5/5")
+    func fiveBarSignalIconRenderer() {
+        #expect(SignalIconRenderer.clampedBars(-2) == 0)
+        #expect(SignalIconRenderer.clampedBars(4) == 4)
+        #expect(SignalIconRenderer.clampedBars(5) == 5)
+        #expect(SignalIconRenderer.clampedBars(9) == 5)
+
+        let img4 = SignalIconRenderer.menuBarImage(bars: 4)
+        let img5 = SignalIconRenderer.menuBarImage(bars: 5)
+        #expect(img4.isTemplate == true)
+        #expect(img5.isTemplate == true)
+        #expect(img4.accessibilityDescription == "Signal 4 of 5")
+        #expect(img5.accessibilityDescription == "Signal 5 of 5")
+    }
+
+    @Test("Local AES-256-GCM credential vault encrypts on disk and round-trips cleanly")
+    func localEncryptedCredentialVault() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ZTEBarVaultTest-\(UUID().uuidString)", isDirectory: true)
+        let vaultFile = tempDir.appendingPathComponent("credentials.enc")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let writer = KeychainStore(storageURL: vaultFile)
+        #expect(writer.savePassword("SuperSecretAdmin123", for: "F50 Pro-TEST") == true)
+        #expect(writer.saveMihomoSecret("MihomoToken999", for: "F50 Pro-TEST") == true)
+
+        // Ensure raw ciphertext on disk does not contain plaintext passwords
+        let rawOnDisk = try Data(contentsOf: vaultFile)
+        let rawString = String(decoding: rawOnDisk, as: UTF8.self)
+        #expect(!rawString.contains("SuperSecretAdmin123"))
+        #expect(!rawString.contains("MihomoToken999"))
+
+        // Cold-load from a brand-new instance and verify decryption
+        let reader = KeychainStore(storageURL: vaultFile)
+        #expect(reader.password(for: "F50 Pro-TEST") == "SuperSecretAdmin123")
+        #expect(reader.mihomoSecret(for: "F50 Pro-TEST") == "MihomoToken999")
+        #expect(reader.allSavedAccounts() == ["F50 Pro-TEST"])
+        #expect(reader.allSavedMihomoAccounts() == ["F50 Pro-TEST"])
+
+        #expect(reader.deletePassword(for: "F50 Pro-TEST") == true)
+        #expect(reader.password(for: "F50 Pro-TEST") == nil)
+        #expect(reader.mihomoSecret(for: "F50 Pro-TEST") == "MihomoToken999")
+    }
+
+    @Test("Router password persistence only saves permanently when both save and auto-login are enabled")
+    func routerPasswordPersistencePolicy() {
+        let offOff = RouterPasswordPersistenceMode.resolve(savePassword: false, autoLogin: false)
+        #expect(offOff == .sessionOnly)
+        #expect(offOff.shouldPersistToDisk == false)
+        #expect(offOff.shouldAutoLogin == false)
+
+        let offOn = RouterPasswordPersistenceMode.resolve(savePassword: false, autoLogin: true)
+        #expect(offOn == .sessionOnly)
+        #expect(offOn.shouldPersistToDisk == false)
+        #expect(offOn.shouldAutoLogin == false)
+
+        let onOff = RouterPasswordPersistenceMode.resolve(savePassword: true, autoLogin: false)
+        #expect(onOff == .memoryOnly)
+        #expect(onOff.shouldPersistToDisk == false)
+        #expect(onOff.shouldAutoLogin == false)
+
+        let onOn = RouterPasswordPersistenceMode.resolve(savePassword: true, autoLogin: true)
+        #expect(onOn == .permanentAutoLogin)
+        #expect(onOn.shouldPersistToDisk == true)
+        #expect(onOn.shouldAutoLogin == true)
+    }
 }

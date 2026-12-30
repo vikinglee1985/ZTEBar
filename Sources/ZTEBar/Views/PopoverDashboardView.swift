@@ -357,7 +357,7 @@ public struct PopoverDashboardView: View {
         return Button {
             guard !isCurrent else { return }
             if !isLoggedIn {
-                showSIMSwitchFeedback("请先在设置中配置设备后台密码后再切换", isError: true)
+                showSIMSwitchFeedback("请先在设置中登录设备后台后再切换", isError: true)
                 return
             }
             performSIMSwitch(to: option, on: device)
@@ -472,9 +472,8 @@ public struct PopoverDashboardView: View {
                     Spacer()
 
                     VStack(alignment: .trailing, spacing: 2) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "cellularbars", variableValue: Double(device.rf.signalBars) / 5.0)
-                                .font(.system(size: 14, weight: .medium))
+                        HStack(spacing: 5) {
+                            SignalBarsView(bars: device.rf.signalBars, barWidth: 2.5, spacing: 1.6, maxHeight: 12)
                                 .foregroundStyle(signalColor(for: device.rf))
                             Text(device.rf.shortNetworkBadge)
                                 .font(.system(size: 14, weight: .bold))
@@ -672,7 +671,7 @@ public struct PopoverDashboardView: View {
                         }
                     }
                 } else if device.authState != .authenticated {
-                    Text("提示：配置后台密码后可显示本月累计流量与会话时长")
+                    Text("提示：登录设备后台后可显示本月累计流量与会话时长")
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
                 }
@@ -1424,7 +1423,7 @@ public struct PopoverDashboardView: View {
             }
 
             Button {
-                Task { await monitor.refreshNow() }
+                Task { await monitor.refreshNow(forceRetryAuth: true) }
             } label: {
                 Image(systemName: "arrow.clockwise")
                     .font(.system(size: 11))
