@@ -32,7 +32,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     private let monitor: DeviceMonitor
     private let settings: AppSettings
     private let settingsWindowController: SettingsWindowController
-    private var statusItem: NSStatusItem
+    private var statusItem: NSStatusItem?
     private let popover: NSPopover
     private var cancellables: Set<AnyCancellable> = []
 
@@ -44,22 +44,47 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         self.monitor = monitor
         self.settings = settings
         self.settingsWindowController = settingsWindowController
-        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.popover = NSPopover()
         super.init()
 
-        setupStatusItem()
+        // One-time cleanup: older builds toggled `statusItem.isVisible = false` when
+        // `autoHideWhenOffline` was enabled, which on macOS 26/27 persists
+        // `NSStatusItem VisibleCC Item-0 = 0` in Control Center / MenuBarAgent and keeps
+        // the icon permanently hidden even after reconnecting.
+        let defaults = UserDefaults.standard
+        if !defaults.bool(forKey: "didMigrateStatusItemVisibilityV202") {
+            defaults.removeObject(forKey: "NSStatusItem VisibleCC Item-0")
+            defaults.removeObject(forKey: "NSStatusItem Visible Item-0")
+            defaults.set(true, forKey: "didMigrateStatusItemVisibilityV202")
+        }
+
         setupPopover()
         bindUpdates()
         updateStatusItemUI()
     }
 
-    private func setupStatusItem() {
-        guard let button = statusItem.button else { return }
-        button.target = self
-        button.action = #selector(togglePopover(_:))
-        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        button.imagePosition = .imageLeading
+    private func ensureStatusItem() -> NSStatusItem {
+        if let existing = statusItem {
+            return existing
+        }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(togglePopover(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.imagePosition = .imageLeading
+        }
+        statusItem = item
+        return item
+    }
+
+    private func removeStatusItemIfPresent() {
+        guard let existing = statusItem else { return }
+        if popover.isShown {
+            popover.performClose(nil)
+        }
+        NSStatusBar.system.removeStatusItem(existing)
+        statusItem = nil
     }
 
     private func setupPopover() {
@@ -98,11 +123,15 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     func updateStatusItemUI() {
-        let visible = monitor.shouldShowMenuBarExtra
-        if statusItem.isVisible != visible {
-            statusItem.isVisible = visible
+        // Use add/remove rather than `statusItem.isVisible = false` so macOS Control Center
+        // never persists `NSStatusItem VisibleCC Item-0 = 0` when auto-hiding offline.
+        guard monitor.shouldShowMenuBarExtra else {
+            removeStatusItemIfPresent()
+            return
         }
-        guard let button = statusItem.button else { return }
+
+        let item = ensureStatusItem()
+        guard let button = item.button else { return }
 
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
 
@@ -172,7 +201,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {
-        guard let button = statusItem.button else { return }
+        guard let button = statusItem?.button else { return }
         if popover.isShown {
             popover.performClose(sender)
         } else {

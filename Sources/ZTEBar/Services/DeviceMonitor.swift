@@ -28,7 +28,9 @@ public final class DeviceMonitor: ObservableObject {
 
     private let discovery = NetworkDiscovery()
     private var pollingTask: Task<Void, Never>?
+    private var networkFollowUpTask: Task<Void, Never>?
     private var refreshInFlight = false
+    private var pendingRefreshAfterInFlight = false
     private var cancellables: Set<AnyCancellable> = []
     /// In-memory-only passwords used when "保存登录密码" is enabled without "自动登录".
     /// Never written to disk and cleared automatically when the app quits.
@@ -83,8 +85,10 @@ public final class DeviceMonitor: ObservableObject {
 
         discovery.startMonitoring { [weak self] in
             Task { @MainActor [weak self] in
-                await self?.apiClient.clearAllLoginFailures()
-                await self?.refreshNow()
+                guard let self else { return }
+                await self.apiClient.clearAllLoginFailures()
+                await self.refreshNow()
+                self.scheduleNetworkChangeFollowUps()
             }
         }
 
@@ -96,7 +100,24 @@ public final class DeviceMonitor: ObservableObject {
     public func stop() {
         pollingTask?.cancel()
         pollingTask = nil
+        networkFollowUpTask?.cancel()
+        networkFollowUpTask = nil
         discovery.stopMonitoring()
+    }
+
+    /// Wi-Fi / USB DHCP negotiation often finishes 2-6s after the initial NWPathMonitor event.
+    /// Schedule brief follow-up probes when offline so `autoHideWhenOffline` always wakes reliably.
+    private func scheduleNetworkChangeFollowUps() {
+        networkFollowUpTask?.cancel()
+        networkFollowUpTask = Task { @MainActor [weak self] in
+            for delaySec in [3.0, 4.5] {
+                try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                if !self.isConnected {
+                    await self.refreshNow()
+                }
+            }
+        }
     }
 
     public func selectDevice(_ id: String) {
@@ -105,12 +126,21 @@ public final class DeviceMonitor: ObservableObject {
     }
 
     public func refreshNow(forceRetryAuth: Bool = false) async {
-        guard !refreshInFlight else { return }
+        if refreshInFlight {
+            pendingRefreshAfterInFlight = true
+            return
+        }
         refreshInFlight = true
         isScanning = true
         defer {
             refreshInFlight = false
             isScanning = false
+            if pendingRefreshAfterInFlight {
+                pendingRefreshAfterInFlight = false
+                Task { @MainActor [weak self] in
+                    await self?.refreshNow()
+                }
+            }
         }
         if forceRetryAuth {
             await apiClient.clearAllLoginFailures()
